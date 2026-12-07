@@ -63,8 +63,22 @@ SUBSET12 <- paste("cds_gc,gc3_internal,transcript_gc,log2_cds_length,log2_total_
                   "log2_utr3_length,csc_internal,tai_gtrnadb,tco_struct_accessibility_cds_mean,",
                   "g4mer_mean_cds,proline_fraction", sep = "")
 if (normshap12) tag <- paste0(tag, "_normshap12")
+# Optional "only3d" (any position after the first): keep only the eIF3d columns - every suffix
+# starting eif33d_, i.e. the MDA-MB-231 / MCF7-SIX1 / HeLa 3d knockdowns and the eIF3d-TEV
+# cap-binding runs - with larger fonts. Writes under its own tag, so the full figure is kept.
+#   Rscript code/translational_control_overview/15b_render_all_celllines.R intrinsic_capbind normshap12 only3d
+only3d <- "only3d" %in% args[-1]
+EXPS <- mk(fs)
+if (only3d) {
+  ee <- strsplit(EXPS, ";")[[1]]
+  ee <- ee[startsWith(sub("^[^=]*=", "", ee), "eif33d_")]
+  stopifnot("no eIF3d columns left" = length(ee) > 0)
+  EXPS <- paste(ee, collapse = ";")
+  tag <- paste0(tag, "_3donly")
+}
 rmarkdown::render(here::here("code/translational_control_overview/15_shap_heatmap.Rmd"),
-  params = list(experiments = mk(fs), allow_mixed_genes = TRUE, reduced_suffix = "",
+  params = list(experiments = EXPS, allow_mixed_genes = TRUE, reduced_suffix = "",
+                subset_fontsize = if (only3d) 14 else 9,
                 # Correlated-feature clusters computed on THIS model's feature set: the intrinsic
                 # heatmap uses 14_ run on the 57 intrinsic features, so no group counts an
                 # external feature the model never saw (memberships verified identical otherwise).
@@ -72,7 +86,7 @@ rmarkdown::render(here::here("code/translational_control_overview/15_shap_heatma
                 out_tag = tag,
                 share_basis = if (normshap12) "per_gene" else "pooled",
                 feature_subset = if (normshap12) SUBSET12 else "",
-                footnote = if (grepl("*", mk(fs), fixed = TRUE)) FOOT else ""),
+                footnote = if (grepl("*", EXPS, fixed = TRUE)) FOOT else ""),
   output_file = paste0("15_shap_heatmap_", tag, ".html"),
   intermediates_dir = tempfile(), quiet = TRUE, envir = new.env())
 # The model-free companions (Spearman rho per feature; top-100 mean values) use the same columns,

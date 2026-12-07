@@ -1,0 +1,387 @@
+---
+title: "Cap-proximal sequence at the measured TSS, eIF3d-promoted vs expressed background"
+author: "Kate"
+date: "`r Sys.Date()`"
+output: html_document
+params:
+  pos_geneset_csv: "hypoxia_3d_promotes_TE_1hr_lfc0.5.csv"
+  bg_geneset_csv: "si3d_expressed_background_pool.csv"
+  tss_csv: "tss_table_mdamb231.csv"
+  feature_matrix: "translational_control_overview/feature_matrix_tco.rds"
+  n_draws: 1000
+  plot_tag: ""
+editor_options:
+  chunk_output_type: console
+---
+
+```{r}
+if (exists("params") && !isTRUE(getOption("knitr.in.progress"))) rm(params)
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+```{r params-fallback}
+if (!exists("params")) {
+  params <- list(
+    pos_geneset_csv = "hypoxia_3d_promotes_TE_1hr_lfc0.5.csv",
+    bg_geneset_csv = "si3d_expressed_background_pool.csv",
+    tss_csv = "tss_table_mdamb231.csv",
+    feature_matrix = "translational_control_overview/feature_matrix_tco.rds",
+    n_draws = 1000,
+    plot_tag = ""
+  )
+}
+```
+
+# The question
+
+eIF3d binds the cap directly (Lee et al. 2016, *Nature* 536:96). If that binding is
+selective, the selectivity should show up in the first few nucleotides after the cap, which
+is the part of the mRNA a cap-binding protein is in contact with. The cap-adjacent
+nucleotide is known to be read by the translation machinery: it changes eIF4E binding and
+translation efficiency (Tamarkin-Ben-Harush et al. 2017, *eLife* 6:e21907). That paper found eIF4E binds capped
+RNAs beginning with cytidine least well, and - directly relevant here - that cap-proximal
+nucleotides have little effect under optimal growth but large effects on the translational
+response to stress, with purine-initiated mRNAs relatively refractory to stress.
+
+Four things are tested here, all at the **measured** (refTSS) start rather than the
+annotated one:
+
+| | |
+|---|---|
+| **+1 nucleotide** | is the cap-adjacent base A/G rather than C/U in the promoted set? |
+| **TOP-like start** | C at +1 followed by a pyrimidine run. The threshold is ours (see below), not a published definition |
+| **measured 5'UTR length** | does using the measured start change the promoted-vs-background length difference? |
+| **TISU** | the short-5'UTR, cap-proximal-AUG initiation element (Elfakess & Dikstein 2008) |
+
+**A caveat that cannot be resolved from sequence.** A cap-adjacent A can also carry the m6Am
+modification, so any "+1 purine matters" result has a modification reading as well as a
+sequence one. (The identity of the writer enzyme is not sourced here - look it up before
+putting it in a figure or a manuscript.) Sequence alone cannot separate them. The one m6A table in this repo
+(Mukhopadhyay 2023) is HEK293T, so it will not settle it either.
+
+```{r libs}
+library(here)
+library(tidyverse)
+library(GenomicFeatures)
+library(GenomicRanges)
+library(Biostrings)
+library(BSgenome.Hsapiens.UCSC.hg38)
+
+set.seed(9)
+
+eif3d_color <- "#E69F00"
+```
+
+# 1. Sequence at the measured TSS
+
+```{r load}
+tss <- read_csv(here("output", "tss_cage", params$tss_csv), show_col_types = FALSE)
+pos <- read_csv(here("output", "genesets", params$pos_geneset_csv), show_col_types = FALSE)
+bg  <- read_csv(here("output", "genesets", params$bg_geneset_csv), show_col_types = FALSE)
+
+txdb <- AnnotationDbi::loadDb(here("accessories", "human", "txdb.gencode49.sqlite"))
+tx_all <- transcripts(txdb, columns = "tx_name")
+tx_all$transcript_id_clean <- sub("\\..*", "", tx_all$tx_name)
+
+chrom <- as.character(seqnames(tx_all))[match(tss$transcript_id_clean,
+                                              tx_all$transcript_id_clean)]
+stopifnot("could not place every TSS on a chromosome" = !any(is.na(chrom)))
+```
+
+```{r extract}
+genome <- BSgenome.Hsapiens.UCSC.hg38
+
+# A 20 nt window: 5 nt upstream of the measured start and 15 nt from it onward, in
+# transcript direction. Upstream positions are carried only for the initiator check below.
+flank_up <- 5
+flank_dn <- 15
+
+gr <- GRanges(
+  seqnames = chrom,
+  ranges = IRanges(
+    start = ifelse(tss$strand == "+", tss$measured_tss - flank_up,
+                   tss$measured_tss - flank_dn + 1),
+    end   = ifelse(tss$strand == "+", tss$measured_tss + flank_dn - 1,
+                   tss$measured_tss + flank_up)
+  ),
+  strand = tss$strand
+)
+seqs <- getSeq(genome, gr)
+
+stopifnot("window width is wrong" = all(width(seqs) == flank_up + flank_dn))
+
+# Position +1 is the measured start itself.
+tss <- tss %>%
+  mutate(
+    nt_minus1 = as.character(subseq(seqs, flank_up, flank_up)),
+    nt_plus1  = as.character(subseq(seqs, flank_up + 1, flank_up + 1)),
+    first10   = as.character(subseq(seqs, flank_up + 1, flank_up + 10))
+  )
+```
+
+## Validation: the initiator PyPu rule
+
+Independent of our data, and exactly the thing a coordinate or strand error would break:
+transcription initiates preferentially at a pyrimidine-purine (PyPu) dinucleotide, so
+position -1 is pyrimidine-enriched and +1 is purine-enriched. If our measured start were off
+by a few bases, on the wrong strand, or on the wrong build, this structure would wash out.
+
+The PyPu preference is widely reported in CAGE data and is analysed in the FANTOM3
+supplementary material (<https://fantom3.gsc.riken.jp/3/doc/Carninci_complete_SOM.pdf>). A
+canonical primary citation for it was looked for and **not** established, so none is given
+here rather than guessing one. The check stands on our own numbers either way: it either
+reproduces in this data or it does not.
+
+```{r initiator}
+cat("+1 base composition:\n"); print(round(prop.table(table(tss$nt_plus1)), 3))
+cat("\n-1 base composition:\n"); print(round(prop.table(table(tss$nt_minus1)), 3))
+
+purine_p1 <- mean(tss$nt_plus1 %in% c("A", "G"))
+pyr_m1    <- mean(tss$nt_minus1 %in% c("C", "T"))
+
+cat("\npurine at +1:", round(purine_p1, 3), "   pyrimidine at -1:", round(pyr_m1, 3), "\n")
+
+stopifnot("no purine enrichment at +1 - measured TSS coordinates look wrong" =
+            purine_p1 > 0.5)
+stopifnot("no pyrimidine enrichment at -1 - measured TSS coordinates look wrong" =
+            pyr_m1 > 0.5)
+```
+
+# 2. Assemble the two sets
+
+```{r sets}
+dat <- tss %>%
+  mutate(set = case_when(
+    gene_id_clean %in% pos$ensembl_gene ~ "eIF3d hypoxia promotes",
+    gene_id_clean %in% bg$ensembl_gene  ~ "Expressed background",
+    TRUE ~ NA_character_
+  )) %>%
+  filter(!is.na(set))
+
+n_pos <- sum(dat$set == "eIF3d hypoxia promotes")
+n_bg  <- sum(dat$set == "Expressed background")
+cat("promoted:", n_pos, "  background:", n_bg, "\n")
+```
+
+A reusable null band: draw `n_pos` background genes, compute the same fraction, repeat.
+The empirical p is `(k + 1) / (n + 1)`, so its floor is `1 / (n_draws + 1)`, never 0.
+
+```{r null-fn}
+null_band_fraction <- function(flag_col, n_draws = params$n_draws) {
+  obs <- mean(dat[[flag_col]][dat$set == "eIF3d hypoxia promotes"], na.rm = TRUE)
+  v   <- dat[[flag_col]][dat$set == "Expressed background"]
+  nulls <- replicate(n_draws, mean(sample(v, n_pos), na.rm = TRUE))
+  k <- sum(abs(nulls - median(nulls)) >= abs(obs - median(nulls)))
+  tibble(
+    feature = flag_col,
+    promoted_frac = obs,
+    null_centre = median(nulls),
+    null_lo = quantile(nulls, 0.025),
+    null_hi = quantile(nulls, 0.975),
+    z = (obs - mean(nulls)) / sd(nulls),
+    emp_p = (k + 1) / (n_draws + 1)
+  )
+}
+```
+
+# 3. The +1 nucleotide
+
+```{r plus1}
+comp <- dat %>%
+  dplyr::count(set, nt_plus1) %>%
+  group_by(set) %>%
+  mutate(frac = n / sum(n)) %>%
+  ungroup()
+
+knitr::kable(
+  comp %>% dplyr::select(set, nt_plus1, n, frac) %>% arrange(nt_plus1, set),
+  digits = 3
+)
+```
+
+```{r plus1-plot, fig.width = 5, fig.height = 3.5}
+ggplot(comp, aes(nt_plus1, frac, fill = set)) +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = c("eIF3d hypoxia promotes" = eif3d_color,
+                               "Expressed background" = "grey70")) +
+  labs(x = "nucleotide at +1 (measured TSS)", y = "fraction of transcripts", fill = NULL,
+       subtitle = paste0("n = ", n_pos, " promoted, ", n_bg, " background")) +
+  theme_classic(base_size = 12) +
+  theme(legend.position = "bottom")
+
+ggsave(here("plots", paste0("tss05_plus1_nucleotide", params$plot_tag, ".pdf")), width = 5, height = 3.5)
+```
+
+```{r plus1-tests}
+dat <- dat %>%
+  mutate(
+    purine_plus1 = nt_plus1 %in% c("A", "G"),
+    a_plus1      = nt_plus1 == "A",
+    # TOP-like: C at +1 then a pyrimidine run. The ">= 4 pyrimidines in +2..+9" cut is
+    # OURS, chosen here - it is not a published 5'TOP definition and was not taken from
+    # one. Published definitions vary in run length and in how strictly they are anchored,
+    # so treat this as a descriptive proxy and re-derive it from a named source before any
+    # claim rests on the exact fraction.
+    top_like = nt_plus1 == "C" &
+      str_count(str_sub(first10, 2, 9), "[CT]") >= 4
+  )
+
+plus1_tbl <- bind_rows(
+  null_band_fraction("purine_plus1"),
+  null_band_fraction("a_plus1"),
+  null_band_fraction("top_like")
+)
+knitr::kable(plus1_tbl, digits = c(0, 4, 4, 4, 4, 2, 4))
+
+# A chi-square on the full 4-way composition, as a single omnibus statement.
+tab <- table(dat$set, dat$nt_plus1)
+cat("\nchi-square on the 4-way +1 composition: p =",
+    format.pval(chisq.test(tab)$p.value), " n =", sum(tab), "\n")
+```
+
+# 4. Does the measured start change the 5'UTR length picture?
+
+Every 5'UTR length in this repo is annotated-start based. The measured start gives a
+corrected length: the annotated 5'UTR length minus how far downstream the measured start
+sits. A negative corrected length means the measured start is **inside the CDS region** for
+that isoform, which is a sign the refTSS region belongs to a different isoform rather than
+a real result - those are reported and dropped, not clamped.
+
+```{r utr5}
+fm <- readRDS(here("output", params$feature_matrix)) %>%
+  dplyr::select(transcript_id_clean, utr5_length)
+
+u <- dat %>%
+  left_join(fm, by = "transcript_id_clean") %>%
+  mutate(
+    offset = if_else(strand == "+", measured_tss - annotated_tss,
+                     annotated_tss - measured_tss),
+    utr5_length_measured = utr5_length - offset
+  )
+
+cat("negative corrected 5'UTR lengths (dropped):",
+    sum(u$utr5_length_measured <= 0, na.rm = TRUE),
+    sprintf("(%.1f%%)\n", 100 * mean(u$utr5_length_measured <= 0, na.rm = TRUE)))
+
+u <- u %>% filter(!is.na(utr5_length_measured), utr5_length_measured > 0)
+
+len_tbl <- u %>%
+  group_by(set) %>%
+  summarise(n = n(),
+            annotated = median(utr5_length, na.rm = TRUE),
+            measured = median(utr5_length_measured, na.rm = TRUE),
+            .groups = "drop")
+knitr::kable(len_tbl, digits = 1)
+
+cat("\nWilcoxon on annotated 5'UTR length: p =",
+    format.pval(wilcox.test(utr5_length ~ set, data = u)$p.value), "\n")
+cat("Wilcoxon on measured 5'UTR length:  p =",
+    format.pval(wilcox.test(utr5_length_measured ~ set, data = u)$p.value), "\n")
+```
+
+If the measured version separates the sets more sharply than the annotated one, the
+annotation was blurring a real 5'-end signal. If it separates them less, part of the
+existing 5'UTR length result was annotation artifact. Either way this is the number that
+says whether redoing the 5'UTR features on measured starts is worth the work.
+
+```{r utr5-plot, fig.width = 8, fig.height = 3.5}
+u %>%
+  dplyr::select(set, annotated = utr5_length, measured = utr5_length_measured) %>%
+  pivot_longer(-set, names_to = "start_used", values_to = "len") %>%
+  ggplot(aes(log2(len), color = set)) +
+  geom_density(linewidth = 0.8) +
+  facet_wrap(~start_used) +
+  scale_color_manual(values = c("eIF3d hypoxia promotes" = eif3d_color,
+                                "Expressed background" = "grey70")) +
+  labs(x = "log2 5'UTR length", y = "density", color = NULL,
+       subtitle = paste0("n = ", sum(u$set == "eIF3d hypoxia promotes"),
+                         " promoted, ", sum(u$set == "Expressed background"),
+                         " background")) +
+  theme_classic(base_size = 12) +
+  theme(legend.position = "bottom")
+
+ggsave(here("plots", paste0("tss05_utr5_length_annotated_vs_measured", params$plot_tag, ".pdf")), width = 8, height = 3.5)
+```
+
+# 5. TISU
+
+TISU (Translation Initiator of Short 5'UTR) is a cap-proximal initiation element spanning
+the start codon of genes with an extremely short 5'UTR (Elfakess & Dikstein 2008,
+*PLoS One* 3:e3094, PMC2518114; that paper also reports it as a YY1 transcription
+regulatory element). It is the clearest existing case of 5'-end-proximal initiation
+specificity, so whether the promoted set is enriched for it is worth one test.
+
+Note on what is *not* claimed here: the scanning-independent mechanism often attributed to
+TISU is from a later paper by the same group, not the 2008 one, and its details were not
+looked up - so no mechanism claim is made.
+
+TISU is rare, so this is a Fisher test rather than a null band.
+
+**Do not use the TISU number yet.** The consensus string in the chunk below was written
+from memory rather than parsed from the paper, which is the failure mode that produced the
+Kozak PWM bug in `01h_`. It needs checking against Elfakess & Dikstein 2008 before the
+result counts.
+
+```{r tisu}
+tx_seqs <- extractTranscriptSeqs(genome, exonsBy(txdb, by = "tx", use.names = TRUE))
+names(tx_seqs) <- sub("\\..*", "", names(tx_seqs))
+
+tisu <- u %>%
+  mutate(seq_idx = match(transcript_id_clean, names(tx_seqs))) %>%
+  filter(!is.na(seq_idx))
+
+# The TISU window: -4..+8 around the A of the annotated start codon.
+start_pos <- tisu$utr5_length + 1
+ok <- start_pos >= 5 & (start_pos + 8) <= width(tx_seqs)[tisu$seq_idx]
+tisu <- tisu[ok, ]
+start_pos <- start_pos[ok]
+
+win <- subseq(tx_seqs[tisu$seq_idx], start = start_pos - 4, width = 12)
+
+# Sanity: positions 5-7 of that window must be the start codon.
+cat("windows whose positions 5-7 are ATG:",
+    round(mean(as.character(subseq(win, 5, 7)) == "ATG"), 4), "\n")
+stopifnot("the TISU window is not centred on the annotated start codon" =
+            mean(as.character(subseq(win, 5, 7)) == "ATG") > 0.95)
+
+# CAVEAT, unresolved: this consensus (SAASATGGCGGC -> [GC]AA[GC]ATGGCGGC) was written
+# from memory, NOT parsed from Elfakess & Dikstein 2008. That is the same hand-transcribed
+# reference value that produced the `01h_` Kozak PWM bug, and here it is the whole
+# definition of the feature - a wrong base makes the TISU number meaningless rather than
+# merely noisy. Before this result is used for anything, read the consensus out of the
+# paper (PMC2518114, doi:10.1371/journal.pone.0003094) and check it against this string.
+# The exact-match anchoring is also strict: the published element tolerates mismatches,
+# so this counts only perfect matches and undercounts TISU genes.
+tisu$tisu_match <- str_detect(as.character(win), "^[GC]AA[GC]ATGGCGGC$")
+
+knitr::kable(
+  tisu %>% group_by(set) %>%
+    summarise(n = n(), tisu = sum(tisu_match),
+              frac = mean(tisu_match), .groups = "drop"),
+  digits = 5
+)
+
+# Orient the table so the odds ratio reads "promoted vs background", and name the
+# direction in words - a bare OR from fisher.test() is oriented by factor level order and
+# is easy to read backwards.
+tt <- table(factor(tisu$set, levels = c("Expressed background", "eIF3d hypoxia promotes")),
+            factor(tisu$tisu_match, levels = c(FALSE, TRUE)))
+ft <- fisher.test(tt)
+
+frac_pos <- mean(tisu$tisu_match[tisu$set == "eIF3d hypoxia promotes"])
+frac_bg  <- mean(tisu$tisu_match[tisu$set == "Expressed background"])
+
+cat("\nTISU in promoted:", round(100 * frac_pos, 3), "%  background:",
+    round(100 * frac_bg, 3), "%\n")
+cat("Fisher p =", format.pval(ft$p.value),
+    " odds ratio (promoted vs background) =", round(ft$estimate, 3), "\n")
+cat("direction:", if (frac_pos > frac_bg) "TISU ENRICHED in the promoted set" else
+                  "TISU DEPLETED in the promoted set", "\n")
+```
+
+```{r session}
+sessionInfo()
+```

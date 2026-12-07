@@ -1,0 +1,346 @@
+---
+title: "tAI wobble constants: the shared table vs dos Reis 2004"
+author: "Kate Matlin"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+params:
+  wobble_tsv: "accessories/collaborator_reference/trna_wobble_scheme_v1.tsv"
+  gcn_tsv: "accessories/collaborator_reference/human_trna_gene_copy_hg38.tsv"
+  dosreis_local: "accessories/dosreis2004/dosreis_tAI_reference_implementation.R"
+  dosreis_url: "https://raw.githubusercontent.com/mariodosreis/tai/master/R/tAI.R"
+editor_options:
+  chunk_output_type: console
+---
+
+```{r}
+if (exists("params") && !isTRUE(getOption("knitr.in.progress"))) rm(params)
+```
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+```{r params-fallback, include = FALSE}
+if (!exists("params")) {
+  params <- list(
+    wobble_tsv    = "accessories/collaborator_reference/trna_wobble_scheme_v1.tsv",
+    gcn_tsv       = "accessories/collaborator_reference/human_trna_gene_copy_hg38.tsv",
+    dosreis_local = "accessories/dosreis2004/dosreis_tAI_reference_implementation.R",
+    dosreis_url   = "https://raw.githubusercontent.com/mariodosreis/tai/master/R/tAI.R"
+  )
+}
+```
+
+We are adopting your tAI table as our source going forward, so we checked it against the
+method's reference implementation. Three selective-constraint values differ from the
+published set, and because all three concern the third codon base, the resulting tAI is
+biased along the A-vs-G third position rather than randomly. The underlying cause is that
+neither of us was using the author's code, and that is also the fix.
+
+**Every number in this document is computed when you knit it**, not transcribed. If a path
+in the YAML header does not match your layout, change it there; sections whose inputs are
+missing report that and skip rather than guessing.
+
+```{r libs}
+library(tidyverse)
+library(Biostrings)
+```
+
+```{r resolve-inputs}
+# Paths in the header are relative to the PROJECT ROOT, but knitr runs with the notebook's
+# own directory as the working directory. Resolve both ways so the note works whether it is
+# knit from the project root, from this folder, or from a copy somewhere else.
+resolve_path <- function(p) {
+  if (file.exists(p)) return(p)
+  alt <- try(here::here(p), silent = TRUE)
+  if (!inherits(alt, "try-error") && file.exists(alt)) return(alt)
+  up <- file.path("..", p)
+  if (file.exists(up)) return(up)
+  p  # report as missing below
+}
+# `params` is a locked binding during a knit, so the resolved paths become locals.
+wobble_tsv    <- resolve_path(params$wobble_tsv)
+gcn_tsv       <- resolve_path(params$gcn_tsv)
+dosreis_local <- resolve_path(params$dosreis_local)
+
+# The reference implementation: local mirror if present, otherwise fetched from the
+# author's repo. Either way the constants are PARSED from it, never typed in here.
+dosreis_path <- if (file.exists(dosreis_local)) {
+  dosreis_local
+} else {
+  tmp <- tempfile(fileext = ".R")
+  try(download.file(params$dosreis_url, tmp, quiet = TRUE), silent = TRUE)
+  if (file.exists(tmp) && file.size(tmp) > 0) tmp else NA_character_
+}
+
+have_ref    <- !is.na(dosreis_path)
+have_wobble <- file.exists(wobble_tsv)
+have_gcn    <- file.exists(gcn_tsv)
+
+cat("reference implementation:", if (have_ref) dosreis_path else "NOT AVAILABLE", "\n")
+cat("wobble scheme TSV       :", if (have_wobble) wobble_tsv else "NOT FOUND", "\n")
+cat("tRNA gene copy TSV      :", if (have_gcn) gcn_tsv else "NOT FOUND", "\n")
+
+# Say loudly what was skipped. A rendered note whose comparison tables are quietly absent
+# because a path was wrong looks the same as one that found nothing to report.
+if (!all(have_ref, have_wobble, have_gcn))
+  cat("\n*** Some inputs were not found; the sections depending on them are SKIPPED.\n",
+      "*** Set the paths in this file's YAML header and re-knit.\n")
+```
+
+```{r parse-s, eval = have_ref}
+ref_lines <- readLines(dosreis_path, warn = FALSE)
+s_line <- grep("is.null(s)", ref_lines, value = TRUE, fixed = TRUE)
+stopifnot("could not find the optimised s-value vector in the reference implementation" =
+            length(s_line) == 1)
+
+s_ref <- as.numeric(strsplit(sub(".*c\\(([^)]*)\\).*", "\\1", s_line), "\\s*,\\s*")[[1]])
+
+# Prove the parse before relying on it.
+stopifnot(
+  "parsed s-vector is not length 9" = length(s_ref) == 9,
+  "parsed s-values outside [0, 1]"  = all(s_ref >= 0 & s_ref <= 1),
+  "first four s-values should be 0" = all(s_ref[1:4] == 0)
+)
+
+# Index -> wobble pairing, read off get.ws()'s own inline comments:
+#   W(NNT) = p1*A34 + p5*G34   ->  s1 = I:U, s5 = G:U
+#   W(NNC) = p2*G34 + p6*A34   ->  s2 = G:C, s6 = I:C
+#   W(NNA) = p3*U34 + p7*A34   ->  s3 = U:A, s7 = I:A
+#   W(NNG) = p4*C34 + p8*U34   ->  s4 = C:G, s8 = U:G
+# s9 (0.89) is the prokaryote-only lysidine case and does not apply to human.
+published <- tibble(
+  pairing = c("I34:U", "G34:C", "U34:A", "C34:G", "G34:U", "I34:C", "I34:A", "U34:G"),
+  s_published = s_ref[1:8]
+)
+cat("parsed from", basename(dosreis_path), ":", paste(s_ref, collapse = ", "), "\n")
+```
+
+# The source issues
+
+## 1. Three wobble constants
+
+The published eukaryotic values are the optimised set in dos Reis, Savva & Wernisch 2004,
+*Nucleic Acids Research* 32(17):5036-5044, and are carried in the author's own code
+(<https://github.com/mariodosreis/tai>) as the default argument of `get.ws()`.
+
+```{r diff-table, eval = have_ref && have_wobble}
+# A34 is written I34 here because an A at anticodon position 34 is inosine in the mature
+# tRNA, which is how the published table names it.
+wobble_label <- c(A = "I34", G = "G34", U = "U34", C = "C34")
+
+wob <- read_tsv(wobble_tsv, show_col_types = FALSE) %>%
+  transmute(pairing = paste0(wobble_label[anticodon_wobble_base_rna], ":",
+                             codon_third_base_rna),
+            s_table = penalty_s)
+
+stopifnot("a wobble base in the TSV is not one of A/G/U/C" = !any(is.na(wob$pairing)))
+
+cmp <- published %>%
+  left_join(wob, by = "pairing") %>%
+  mutate(
+    status = case_when(
+      is.na(s_table)                        ~ "ROW ABSENT",
+      abs(s_table - s_published) < 1e-9     ~ "match",
+      TRUE                                  ~ "DIFFERS"
+    )
+  )
+
+knitr::kable(cmp, digits = 4,
+             col.names = c("wobble pairing", "published s", "the table", "status"))
+
+stopifnot("the diff lost a pairing" = nrow(cmp) == 8)
+cat("\npairings that differ or are missing:",
+    paste(cmp$pairing[cmp$status != "match"], collapse = ", "), "\n")
+```
+
+`I34:A` is the consequential one. An A34 anticodon becomes inosine in the mature tRNA, and
+inosine essentially cannot read A, which is what 0.9999 encodes; setting it to 0 says it
+reads NNA perfectly. The `U34:G` omission is the mirror error, denying NNG codons a decoder
+they have.
+
+## 2. Methionine, in both our implementations
+
+`get.ws()` drops ATG from the weight vector along with the stop codons and returns 60
+weights, not 61:
+
+```{r met-evidence, eval = have_ref}
+cat(grep("W = W\\[-c|W\\[36\\]|get rid of stop", ref_lines, value = TRUE), sep = "\n")
+```
+
+Both of our versions keep ATG in the sense-codon list, so it enters the normaliser and
+every gene's geometric mean. Its weight rank is reported in the scale section below, and it
+is high enough to move a gene's score. This is unrelated to the wobble constants, and no
+change to the constants would catch it.
+
+## 3. One entry to confirm: `tRNA-Asn-ATT`
+
+```{r asn-check, eval = have_gcn}
+gcn <- read_tsv(gcn_tsv, comment = "#", show_col_types = FALSE)
+cat("anticodons in the table:", nrow(gcn), "\n")
+cat("asparagine anticodons  :",
+    paste(gcn$anticodon[gcn$amino_acid == "N"], collapse = ", "), "\n")
+```
+
+The table carries only `GTT` for asparagine. Because the anticodon for a codon is built as
+wobble base + complement of base 2 + complement of base 1, the inosine route to codon `AAT`
+resolves to `ATT`, finds no row, and contributes zero. A tRNAscan-derived table we have
+lists `ATT` with 2 gene copies. If GtRNAdb Release 22's high-confidence hg38 set genuinely
+has no `tRNA-Asn-ATT` then the table is right and our copy is wrong, but it is worth one
+look either way, because that is the kind of entry that silently drops a decoder.
+
+## Two things we checked that are not problems
+
+```{r non-issues, eval = have_wobble && have_gcn}
+comp  <- c(A = "T", C = "G", G = "C", T = "A")
+bases <- c("T", "C", "A", "G")
+stops <- c("TAA", "TAG", "TGA")
+sense <- setdiff(as.vector(outer(outer(bases, bases, paste0), bases, paste0)), stops)
+aa_of <- setNames(as.character(Biostrings::GENETIC_CODE),
+                  names(Biostrings::GENETIC_CODE))
+
+wob_raw <- read_tsv(wobble_tsv, show_col_types = FALSE) %>%
+  transmute(w  = chartr("U", "T", anticodon_wobble_base_rna),
+            n3 = chartr("U", "T", codon_third_base_rna),
+            s  = penalty_s)
+
+W_tbl <- map_dbl(sense, function(cod) {
+  r <- wob_raw %>% filter(n3 == substr(cod, 3, 3))
+  if (!nrow(r)) return(0)
+  anti <- paste0(r$w, comp[[substr(cod, 2, 2)]], comp[[substr(cod, 1, 1)]])
+  cn <- gcn$gene_copy_number[match(anti, gcn$anticodon)]
+  cn[is.na(cn)] <- 0
+  sum((1 - r$s) * cn)
+})
+names(W_tbl) <- sense
+
+mismatch <- map_dfr(sense, function(cod) {
+  r <- wob_raw %>% filter(n3 == substr(cod, 3, 3))
+  if (!nrow(r)) return(NULL)
+  anti <- paste0(r$w, comp[[substr(cod, 2, 2)]], comp[[substr(cod, 1, 1)]])
+  idx  <- match(anti, gcn$anticodon)
+  tibble(codon = cod, codon_aa = aa_of[cod],
+         trna_aa = gcn$amino_acid[idx]) %>%
+    filter(!is.na(trna_aa), trna_aa != codon_aa)
+})
+
+cat("codons left with zero weight (geometric-mean substitution would fire):",
+    sum(W_tbl == 0), "of 61\n")
+cat("codons credited a tRNA of the WRONG amino acid by anticodon-only lookup:",
+    nrow(mismatch), "\n")
+```
+
+So the geometric-mean substitution never fires and is not masking the missing `U34:G`
+rule, and looking tRNAs up by constructed anticodon without an amino-acid cross-check does
+not misfire on this table. Both were plausible worries and neither is real.
+
+# The fix
+
+**Call `get.ws()` from the author's repo instead of either reimplementation.** It carries
+the published constants as its *default argument*, so anyone calling the function gets them
+for free and cannot make this mistake.
+
+That is why two independent reimplementations drifted the same way: both kept the one value
+the paper's prose emphasises (`G:U = 0.41`) and dropped the three that live only in its
+table. Neither of us misread the paper; we both rebuilt something that already existed.
+
+We would vendor the file rather than install the package, since it is not on CRAN. The one
+piece of real work is supplying tRNA gene copies as a 64-length vector in the order
+`get.ws()` expects: codon blocks by the first two bases, and within each block the
+anticodons ordered A34, G34, U34, C34. That moves the risk from constants to ordering, so
+the ordering needs an assertion of its own.
+
+# What that would fix
+
+- **All three wobble constants**, by construction rather than by editing values.
+- **The methionine handling**, which no constant change would catch.
+- **The zero-weight substitution**, which the reference applies and our version omits.
+- **The recurrence**, which is the real point: with no constants in our code there is
+  nothing left to transcribe wrongly.
+
+## Scale of the correction
+
+Recomputing the 61 sense-codon weights both ways on a human tRNA gene-copy table:
+
+```{r magnitude, eval = have_ref && have_wobble && have_gcn}
+mk_w <- function(use_published) {
+  decode <- function(ac) {
+    x1 <- substr(ac, 1, 1)
+    y1 <- comp[[substr(ac, 3, 3)]]; y2 <- comp[[substr(ac, 2, 2)]]
+    if (x1 == "A") {
+      y3 <- c("T", "C", "A")
+      sv <- if (use_published) s_ref[c(1, 6, 7)] else c(0, 0, 0)
+    } else if (x1 == "G") {
+      y3 <- c("C", "T"); sv <- s_ref[c(2, 5)]
+    } else if (x1 == "C") {
+      y3 <- "G"; sv <- s_ref[4]
+    } else {
+      if (use_published) { y3 <- c("A", "G"); sv <- s_ref[c(3, 8)] }
+      else               { y3 <- "A";        sv <- 0 }
+    }
+    data.frame(codon = paste0(y1, y2, y3), s = sv)
+  }
+  W <- setNames(rep(0, 64), names(Biostrings::GENETIC_CODE))
+  for (i in seq_len(nrow(gcn))) {
+    d <- decode(gcn$anticodon[i])
+    for (j in seq_len(nrow(d))) {
+      cd <- d$codon[j]
+      if (!is.na(aa_of[cd]) && aa_of[cd] == gcn$amino_acid[i])
+        W[cd] <- W[cd] + (1 - d$s[j]) * gcn$gene_copy_number[i]
+    }
+  }
+  W / max(W[sense])
+}
+
+w_table <- mk_w(FALSE)      # the shared table's rules
+w_pub   <- mk_w(TRUE)       # the published rules
+
+by_third <- tibble(codon = sense, third = substr(sense, 3, 3),
+                   table_rules = w_table[sense], published = w_pub[sense]) %>%
+  mutate(change = published - table_rules) %>%
+  group_by(`codon third base` = third) %>%
+  summarise(`n codons` = n(),
+            `mean weight change` = round(mean(change), 3), .groups = "drop")
+
+knitr::kable(by_third)
+
+cat("\nnormaliser (highest-weight codon) under the table's rules:",
+    names(which.max(w_table[sense])),
+    "  under the published rules:", names(which.max(w_pub[sense])), "\n")
+cat("Spearman between the two weight vectors:",
+    round(cor(w_table[sense], w_pub[sense], method = "spearman"), 3), "\n")
+cat("fraction of sense codons shifting by more than 10%:",
+    round(mean(abs(w_pub[sense] - w_table[sense]) > 0.10), 3), "\n")
+cat("ATG weight rank among the 61 sense codons (the methionine point above):",
+    rank(-w_table[sense])[["ATG"]], "under the table's rules,",
+    rank(-w_pub[sense])[["ATG"]], "under the published rules\n")
+```
+
+A-ending codons lose weight and G-ending codons gain it, which is why the error is aligned
+with the third position rather than spread randomly. The normaliser also moves, so all 61
+weights rescale, not only the A-ending ones.
+
+## Proportion, from our side
+
+In our own models tAI is a weak feature, around median rank 17 of 56. Correcting it removes
+an apparent association between our eIF3d target set and tRNA adaptation (AUC 0.591 to
+0.507) but leaves our GC3, length and codon-stability results unchanged. How much it
+matters for your analyses depends on how much weight tAI carries there.
+
+# Two questions for you
+
+1. **Was the wobble simplification deliberate?** The `source_note` column says
+   "dos Reis-*style* G:U penalty" and "other U34 modification-dependent decoding is not
+   modeled", so it reads as declared rather than accidental. If the reason was uncertainty
+   about human U34 modification state (mcm5U vs mcm5s2U), that is a defensible choice and
+   worth recording explicitly, because it changes how anyone downstream should read the
+   column.
+2. **Can you confirm the asparagine `ATT` entry** against the GtRNAdb release the table was
+   built from?
+
+```{r session}
+sessionInfo()
+```

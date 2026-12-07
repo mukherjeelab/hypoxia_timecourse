@@ -55,7 +55,8 @@ SFX <- c(hypoxia = suffix_of("hypoxia", "1hr"), normoxia = suffix_of("normoxia",
 read_sweep <- function(sfx) {
   files <- setNames(file.path(O, paste0("shap_feature_", sfx, ifelse(1:20 == 9, "", paste0("_negseed", 1:20)),
                                         etag, ".csv")), 1:20)
-  stopifnot("SHAP seed sweep incomplete - run 03l_shap_seed_sweep_tco4e_kernel.R" = all(file.exists(files)))
+  if (!all(file.exists(files))) stop("SHAP seed sweep incomplete for ", sfx, " (", sum(!file.exists(files)),
+                                     " of 20 missing) - run 03l_shap_seed_sweep_tco4e_kernel.R")
   m <- file.path(O, paste0("rf_classifier_", sfx, ".rds"))
   stopifnot("reference SHAP output predates its model - re-render 03_shap.Rmd" =
               file.mtime(files[["9"]]) > file.mtime(m))
@@ -97,7 +98,9 @@ pick <- function(df, cond) {
               !!paste0("share_", cond)  := switch(bar_stat, mean = share_mean, median = share_med, reference = share),
               !!paste0("signed_", cond) := switch(bar_stat, mean = signed_mean, median = signed_med, reference = signed))
 }
-ann <- read_csv(file.path(O, "feature_annotation.csv"), show_col_types = FALSE)
+# the annotation matching the models' matrix: 01r_'s for the positional-GC (tco4eposgc) models
+ann_csv <- if (grepl("posgc", flabel)) "feature_annotation_tco_posgc.csv" else "feature_annotation.csv"
+ann <- read_csv(file.path(O, ann_csv), show_col_types = FALSE)
 d <- pick(h, "hyp") %>% inner_join(pick(n, "nor"), by = "feature") %>%
   inner_join(ci, by = "feature") %>%
   mutate(delta = switch(bar_stat, mean = mean_delta, median = med_delta, reference = share_hyp - share_nor),

@@ -88,7 +88,9 @@ summ <- sweep %>%
       mutate(., abs_lo = mean_abs - qt(0.975, 19) * abs_se, abs_hi = mean_abs + qt(0.975, 19) * abs_se,
              signed_lo = mean_signed - qt(0.975, 19) * signed_se, signed_hi = mean_signed + qt(0.975, 19) * signed_se)
     else . } %>%
-  mutate(category = feature_category(feature, read_csv(file.path(O, "feature_annotation.csv"),
+  # the annotation matching the model's matrix: 01r_'s for the positional-GC (posgc) models
+  mutate(category = feature_category(feature, read_csv(file.path(O, if (grepl("posgc", suffix))
+                                                          "feature_annotation_tco_posgc.csv" else "feature_annotation.csv"),
                                                         show_col_types = FALSE)),
          sign_stable = n_right == 20 | n_left == 20)
 

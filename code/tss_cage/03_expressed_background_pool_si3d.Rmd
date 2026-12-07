@@ -1,0 +1,176 @@
+---
+title: "Expressed background pool for si3d hypoxia 1hr"
+author: "Kate"
+date: "`r Sys.Date()`"
+output: html_document
+params:
+  pos_geneset_csv: "hypoxia_3d_promotes_TE_1hr_lfc0.5.csv"
+  de_csv: "translation_categories_si3d_vs_sictrl_hypoxia_1hr.csv"
+  out_csv: "si3d_expressed_background_pool.csv"
+  gs_name: "si3d_expressed_background_pool"
+  direction_check: "rna_lfc"
+editor_options:
+  chunk_output_type: console
+---
+
+```{r}
+if (exists("params") && !isTRUE(getOption("knitr.in.progress"))) rm(params)
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+```{r params-fallback}
+if (!exists("params")) {
+  params <- list(
+    pos_geneset_csv = "hypoxia_3d_promotes_TE_1hr_lfc0.5.csv",
+    de_csv = "translation_categories_si3d_vs_sictrl_hypoxia_1hr.csv",
+    out_csv = "si3d_expressed_background_pool.csv",
+    gs_name = "si3d_expressed_background_pool",
+    direction_check = "rna_lfc"
+  )
+}
+```
+
+# Purpose
+
+The **si3d** counterpart of `predictive_modeling/02c_expressed_background_pool_si3e.Rmd`,
+which only ever built the si3e pool. The comparator for the TSS questions in `04_`/`05_`.
+
+- **Expressed background pool:** every gene DESeq2 could *test* in the si3d hypoxia 1hr
+  contrast (non-NA `te_padj`), minus every gene in the eIF3d-promoted set. **No screening
+  on effect size at all.**
+- **Not used here:** the screened negative-control set
+  (`output/predictive_modeling/negative_control_genes.csv`), which is genes selected for
+  having *no* eIF3d effect. That set is a legitimate comparator for a different claim
+  ("targets vs eIF3d-protected mRNAs") but it is not a neutral background, so part of any
+  separation against it is a property of the screen.
+
+The claim the TSS comparison makes is therefore "eIF3d-promoted mRNAs vs a **typical
+expressed** mRNA".
+
+This notebook writes the **definition**. It is not pre-intersected with any feature matrix
+or with the TSS table - each consumer intersects and reports its own n.
+
+```{r libs}
+library(here)
+library(tidyverse)
+```
+
+# 1. Load
+
+```{r load}
+de <- read_csv(here("output", params$de_csv), show_col_types = FALSE) %>%
+  mutate(gene_id_clean = sub("\\..*", "", gene_id))
+
+pos <- read_csv(here("output", "genesets", params$pos_geneset_csv), show_col_types = FALSE)
+
+cat("DESeq2 rows:", nrow(de), "\n")
+cat("eIF3d-promoted set:", nrow(pos), "genes\n")
+```
+
+## Direction check
+
+The filenames in `output/` read `si3d_vs_sictrl`, but the DESeq2 coefficient these files
+actually contain is **`sictrl_vs_si3d`** - every LFC column is log2(sictrl / si3d). So
+positive `rna_lfc` means the knockdown *reduced* the transcript. EIF3D's own `rna_lfc` must
+therefore be strongly positive, because the siRNA depletes its own target. If it is
+negative, the contrast direction has flipped and nothing downstream is interpretable.
+
+**MCF7-SIX1 has no `rna_lfc`** (its DE tables come from the 2024 repo as TE-only), so the
+check above cannot run there and would silently skip. `direction_check = "mcf7six1"`
+substitutes two checks that do run:
+
+1. The positive set is **reproduced exactly** from this table (`te_lfc > 0.5`,
+   `te_padj < 0.05`), so the table is in the same orientation the set was defined in.
+2. EIF3D's own `te_lfc` is **negative**, as it is in the MDA-MB-231 table (-1.26): the
+   knockdown target's TE is buffered upward under its own knockdown, and the promotes-positive
+   orientation reports that as negative. The orientation itself was established by three
+   independent checks in `translational_control_overview/10m_mcf7six1_outcome_prep.Rmd`,
+   which negated the source and wrote this table.
+
+```{r direction}
+stopifnot("direction_check must be 'rna_lfc' or 'mcf7six1'" =
+            params$direction_check %in% c("rna_lfc", "mcf7six1"))
+eif3d <- de %>% filter(symbol == "EIF3D")
+stopifnot("EIF3D must appear exactly once" = nrow(eif3d) == 1)
+
+if (params$direction_check == "rna_lfc") {
+  cat("EIF3D rna_lfc:", round(eif3d$rna_lfc, 3), "\n")
+  stopifnot("EIF3D rna_lfc is not strongly positive - contrast direction has flipped" =
+              eif3d$rna_lfc > 2)
+} else {
+  stopifnot("table has an rna_lfc column - use direction_check = 'rna_lfc'" =
+              !"rna_lfc" %in% names(de))
+  rebuilt <- de %>% filter(te_lfc > 0.5, te_padj < 0.05) %>% pull(gene_id_clean)
+  cat("positive set rebuilt from this table:", length(rebuilt), "genes; file has",
+      nrow(pos), "\n")
+  stopifnot("positive set is not reproduced exactly by te_lfc > 0.5 & te_padj < 0.05" =
+              setequal(rebuilt, pos$ensembl_gene))
+  cat("EIF3D te_lfc:", round(eif3d$te_lfc, 3), "\n")
+  stopifnot("EIF3D te_lfc is not negative - orientation differs from the 231 tables" =
+              eif3d$te_lfc < 0)
+}
+```
+
+# 2. Build the pool
+
+```{r build}
+tested <- de %>% filter(!is.na(te_padj))
+cat("genes DESeq2 could test (non-NA te_padj):", nrow(tested), "\n")
+
+pool <- tested %>%
+  filter(!gene_id_clean %in% pos$ensembl_gene) %>%
+  dplyr::select(gene_id_clean, symbol, te_lfc, te_padj)
+
+cat("after removing the", nrow(pos), "promoted genes:", nrow(pool), "\n")
+
+stopifnot("pool must not contain any promoted gene" =
+            !any(pool$gene_id_clean %in% pos$ensembl_gene))
+stopifnot("pool must be larger than the positive set" = nrow(pool) > nrow(pos))
+stopifnot("pool gene ids must be unique" = !any(duplicated(pool$gene_id_clean)))
+```
+
+## What the pool is not screened on
+
+By construction the pool keeps eIF3d-**inhibited** genes and genes with large TE changes
+that simply did not pass the 0.5 cut. Removing them would rebuild the screened set. The
+pool's `te_lfc` distribution should therefore look like the tested transcriptome's, not
+like a band around zero.
+
+```{r unscreened}
+cat("pool te_lfc: median", round(median(pool$te_lfc, na.rm = TRUE), 3),
+    " IQR", paste(round(quantile(pool$te_lfc, c(0.25, 0.75), na.rm = TRUE), 3), collapse = " to "),
+    "\n")
+cat("pool genes with |te_lfc| > 0.5:", sum(abs(pool$te_lfc) > 0.5, na.rm = TRUE),
+    sprintf("(%.1f%%)\n", 100 * mean(abs(pool$te_lfc) > 0.5, na.rm = TRUE)))
+
+stopifnot("pool looks screened on effect size - it should retain large-|te_lfc| genes" =
+            mean(abs(pool$te_lfc) > 0.5, na.rm = TRUE) > 0.05)
+```
+
+# 3. Write
+
+```{r write}
+out <- pool %>%
+  transmute(
+    ensembl_gene = gene_id_clean,
+    db_gene_symbol = symbol,
+    gs_name = params$gs_name,
+    readout = "TE",
+    neg_criteria = paste0(
+      "expressed background: non-NA te_padj in ", params$de_csv,
+      ", excluding all ", nrow(pos), " genes in ", params$pos_geneset_csv,
+      "; NOT screened on effect size"
+    ),
+    built_by = "code/tss_cage/03"
+  )
+
+write_csv(out, here("output", "genesets", params$out_csv))
+cat("wrote", nrow(out), "genes to output/genesets/", params$out_csv, "\n")
+```
+
+```{r session}
+sessionInfo()
+```

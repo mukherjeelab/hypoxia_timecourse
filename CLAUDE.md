@@ -25,6 +25,36 @@ is obvious while the work is fresh is not obvious in a thread I return to in a m
 the work, for a reader who did not. The decision, the plain-language name and the definition are
 what survive that gap.
 
+## Never Write Anything From Memory
+
+**Nothing goes into a notebook, README, plot, commit message or report that was recalled
+rather than looked up.** If a fact is not read out of a file in this repo, a file on disk, a
+page actually fetched, or a tool result in the current session, it does not get written.
+Background knowledge decides what to *check*; it never supplies what to *state*.
+
+This applies with no exceptions to:
+
+- **Citations.** Look up journal, year, volume/issue and DOI or PMID every time, including
+  in a code comment, and including a reference that feels certain. Prefer the DOI or PMID
+  over page numbers - it is checkable. Say which release a paper describes when it differs
+  from the data in use.
+- **Consensus sequences, motifs, matrices and reference constants.** Parse them from a file,
+  never retype them. See "Never transcribe reference values" below.
+- **Numbers, units, gene facts, thresholds and dataset properties.** A plausible number is
+  not a sourced one.
+
+**Why:** these all fail the same way. A recalled value looks exactly like a read one, passes
+every range check, and is invisible until someone independent contradicts it - by which time
+it has travelled into a figure, a slide or a manuscript. Two already happened here: the
+`01h_` Kozak PWM was hand-typed and wrong at positions -3 and -6, and the refTSS citation in
+`code/tss_cage/` was written from memory with a fabricated journal, volume and page
+(*Front Genet* 10:1097; it is *J Mol Biol* 431(13), doi:10.1016/j.jmb.2019.04.045,
+PMID 31075273). A wrong citation is worse than none: a reader who checks it finds nothing.
+
+**When a fact cannot be sourced, write that it is unsourced** - mark it in the code and in
+the report, and leave the result unusable until it is checked. Do not fill the gap and do
+not quietly drop the claim.
+
 ## Running Code
 
 All analysis lives in R Markdown notebooks (`.Rmd`). Open `hypoxia_timecourse.Rproj` in RStudio and knit notebooks individually. There is no Makefile or pipeline runner — notebooks are run in the numerical order implied by their filenames.
@@ -341,8 +371,12 @@ forest, where they would split credit and hide the effect being measured.
 
 **`struct_*` is renamed `tco_struct_*` in this fork** (the inventory's one NAME COLLISION row).
 The collaborator has `struct_accessibility_*` too, but theirs is a whole-transcript fold while
-ours is region-isolated RNAplfold (`-W 150 -L 100`) - same name, different quantity, and
-nothing is refolded. `code/predictive_modeling/` is untouched and keeps the old names. Both
+ours is region-isolated RNAplfold - same name, different quantity, and
+nothing is refolded. **The parameters are not uniform across regions:** CDS and 3'UTR used
+`-W 150 -L 100 -u 30`, but the 5'UTR used `-W 80 -L 40 -u 30`, and no 5'UTR script is
+committed in `cluster_scripts/`. Quoting `-W 150 -L 100` for all `tco_struct_*` columns is
+wrong, and `00_feature_reconciliation.Rmd` section 6 still carries that error, where it also
+invalidates that section's "both sides cap pairing at 150 nt either way" argument. `code/predictive_modeling/` is untouched and keeps the old names. Both
 gates compare on the baseline's spelling, and the rename has to be applied to `baseline_cols`
 as well, or all 18 columns are tagged `added_in = "tco"` and silently dropped from both gates.
 
@@ -524,7 +558,8 @@ the fix was a mixture of all three regions: corrected, the split is CDS 5.78%, 5
 These are defects in `code/predictive_modeling/`, found by the reconciliation above. They are
 fixed only in the fork; the original notebooks are unchanged.
 
-**`kozak_pwm_score` is wrong (`01h_`).** The hand-typed Kozak 1987 matrix has `G = 0.13` at
+**`kozak_pwm_score` is wrong (`01h_`, and copied into `43_` and `78_`).** The hand-typed
+Kozak 1987 matrix has `G = 0.13` at
 position -3; the published table and our own transcripts both give 0.36-0.41. Position -3 is
 the **purine** position (the R in GCCRCCATGG), so the PWM penalises G by 0.93 bits while
 `match_kozak()` in the same notebook scores `[AG]` as equivalent - the two Kozak features
@@ -533,6 +568,16 @@ G). **The existing tier-monotonicity check cannot detect this** and passes under
 because tiers are set mostly by +4 and by `[CT]`-vs-`[AG]`, so a within-tier error cancels in
 the tier means. Any PWM/tier feature needs a **within-tier** check. Practical impact on the
 si3d hypoxia 1hr model: none, because the feature ranks 31 of 51.
+
+**Three hand-typed Kozak matrices now exist and two are wrong.** `43_` carries a verbatim
+copy of `01h_`'s matrix, so the MCF7-SIX1 matrix inherits the same -3/-6 errors. `78_`
+carries a *different* typed matrix whose -3 column is A 0.24 / C 0.28 / G 0.30 / T 0.18 -
+54% purine, i.e. **no -3 signal at all**, at the window's most informative position. Every
+row of `01h_`'s matrix sums to 1.00 and every argmax except -6 matches GCCRCCAUGG, so that
+file's damage is confined to the two documented rows and there is no third hidden error.
+`00_feature_reconciliation.Rmd` in the fork **parses** the matrix out of `01h_`'s source
+instead of retyping it; `01l_build_celltx_baseline.R` retypes it (gated, so not a defect
+today). Any new Kozak work should use the parse.
 
 **A phantom zero contaminates every `struct_*` column (`01d_`, `01k_`).** Both notebooks find
 the `_lunp` header with `str_starts(lines, "#")`, but the second line of an RNAplfold `_lunp`
@@ -594,11 +639,20 @@ Before incorporating any dataset from a published paper into the feature matrix 
 
 Example pattern:
 ```r
-# Zhu 2024: paper reports median sgNT half-life ~3.5h (Fig 2B)
-stopifnot("Zhu2024 median half-life outside expected range" =
+# Plausibility bound on mammalian mRNA half-lives, NOT a value this paper reports.
+# Zhu et al. 2024 (Science 386(6724):eadq8587) report no median half-life in hours, and
+# their Fig 2B is a doxycycline-regulated reporter time-course, not a half-life
+# distribution. An earlier version of this example claimed "paper reports median sgNT
+# half-life ~3.5h (Fig 2B)" - that claim was written from memory and is unsupported.
+stopifnot("median half-life outside the plausible range for mammalian mRNA" =
   between(median(halflives$sgNT_halflife, na.rm = TRUE), 2.5, 5.0))
-cat("Zhu2024 median sgNT half-life:", round(median(halflives$sgNT_halflife, na.rm = TRUE), 2), "h\n")
+cat("median sgNT half-life:", round(median(halflives$sgNT_halflife, na.rm = TRUE), 2), "h\n")
 ```
+
+**A range check is only a replication when the source really states the value.** If the
+paper gives no number, keep the check as an explicit plausibility bound and say so - do not
+dress it up with a figure reference. `20_csc_mrna_stability.Rmd` and
+`22_cnot3_riboseq_slamseq.Rmd` still carry the unsupported Fig 2B wording.
 
 ## Feature Extraction Validation Conventions
 
@@ -624,7 +678,8 @@ Assert value ranges that must hold by definition. Use `stopifnot()` — never `c
 Assert known invariants about specific genes or codon families. These catch implementation errors that pass range checks.
 
 Established examples (copy/adapt for new notebooks):
-- **ACTB CDS GC%**: expected 50–70% (`01_`)
+- **ACTB CDS GC%**: expected 55–65% (`01_`) — this is the bound `01_` actually asserts;
+  an earlier copy of this line said 50–70%, which matched nothing in the code
 - **Ribosomal proteins have above-median CAI**: `median(ribo_cai) > median(all_cai)` (`01g_`)
 - **CTG is optimal Leu codon**: `w["CTG"] == 1` (`01g_`)
 - **Kozak PWM monotonicity**: mean PWM increases tier 0 → 3 (`01h_`, `43_`)

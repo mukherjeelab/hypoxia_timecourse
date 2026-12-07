@@ -644,6 +644,129 @@ stopifnot("tAI must be in [0,1]" = all(tai_scores0 <= 1 + 1e-9, na.rm = TRUE))
 cat("tAI range check passed\n")
 ```
 
+### `tai_dosreis` - the corrected variant
+
+`decode_anticodon()` above does NOT implement dos Reis 2004, although the heading claims
+it does. Checked against the author's own reference implementation, mirrored at
+`accessories/dosreis2004/dosreis_tAI_reference_implementation.R` (fetched 2026-12-04 from
+`github.com/mariodosreis/tai`, `R/tAI.R`), three of the eight eukaryotic selective
+constraints are wrong above:
+
+| wobble pair | published s | used above |
+|---|---|---|
+| I:C | 0.28 | **0** |
+| I:A | 0.9999 | **0** |
+| U:G | 0.68 | **pair omitted entirely** |
+| G:U | 0.41 | 0.41 (correct) |
+| I:U, G:C, U:A, C:G | 0 | 0 (correct) |
+
+So `tai` is inflated for every codon read by an inosine-wobbling tRNA, and the U34->NNG
+pairing is never credited at all.
+
+Per the project's variant-pair convention, the corrected feature is added **alongside**
+`tai` rather than replacing it, so existing results stay reproducible. `tai` and
+`tai_dosreis` are near-duplicates and **must never enter the same forest** - they would
+split credit and hide the effect being measured.
+
+The s-values are **parsed from the mirrored reference implementation**, never retyped: the
+file is the source, and the parse is asserted. The index -> wobble-pair mapping is taken
+from that file's own `get.ws()` comments (`INN -> NNT, NNC, NNA` etc.), not from memory.
+
+```{r tai-dosreis}
+ref_src <- here("accessories", "dosreis2004", "dosreis_tAI_reference_implementation.R")
+stopifnot("dos Reis reference implementation not mirrored - see accessories/dosreis2004/" =
+            file.exists(ref_src))
+
+ref_lines <- readLines(ref_src, warn = FALSE)
+s_line <- grep("^\\s*if\\s*\\(is\\.null\\(s\\)\\)\\s*s\\s*<-\\s*c\\(", ref_lines, value = TRUE)
+stopifnot("could not find the optimised s-value vector in the reference implementation" =
+            length(s_line) == 1)
+
+s_ref <- as.numeric(strsplit(sub(".*c\\(([^)]*)\\).*", "\\1", s_line), "\\s*,\\s*")[[1]])
+
+# Prove the parse before using it: dos Reis's vector is 9 long, bounded in [0, 1], and
+# its first four constraints (the Watson-Crick / I:U pairings) are exactly zero.
+stopifnot(
+  "parsed s-vector is not length 9"        = length(s_ref) == 9,
+  "parsed s-values outside [0, 1]"         = all(s_ref >= 0 & s_ref <= 1),
+  "first four s-values should be 0"        = all(s_ref[1:4] == 0),
+  "no non-zero wobble constraints parsed"  = any(s_ref[5:8] > 0)
+)
+cat("parsed dos Reis s-values:", paste(s_ref, collapse = ", "), "\n")
+
+# Index -> pair, read off get.ws()'s own comments in the mirrored file:
+#   W(NNT) = p1*A34 + p5*G34   ->  s1 = I:U, s5 = G:U
+#   W(NNC) = p2*G34 + p6*A34   ->  s2 = G:C, s6 = I:C
+#   W(NNA) = p3*U34 + p7*A34   ->  s3 = U:A, s7 = I:A
+#   W(NNG) = p4*C34 + p8*U34   ->  s4 = C:G, s8 = U:G
+# s9 (0.89) is the prokaryote-only lysidine I:A case and is not used for human.
+s_IU <- s_ref[1]; s_GC <- s_ref[2]; s_UA <- s_ref[3]; s_CG <- s_ref[4]
+s_GU <- s_ref[5]; s_IC <- s_ref[6]; s_IA <- s_ref[7]; s_UG <- s_ref[8]
+
+decode_anticodon_dosreis <- function(ac) {
+  x1 <- substr(ac, 1, 1); x2 <- substr(ac, 2, 2); x3 <- substr(ac, 3, 3)
+  wc <- c(A = "T", T = "A", G = "C", C = "G")
+  y1 <- unname(wc[x3]); y2 <- unname(wc[x2])
+  if (x1 == "A") {                                     # A34 -> inosine
+    y3 <- c("T", "C", "A"); svs <- c(s_IU, s_IC, s_IA)
+  } else if (x1 == "G") {                              # G34
+    y3 <- c("C", "T");      svs <- c(s_GC, s_GU)
+  } else if (x1 == "C") {                              # C34
+    y3 <- "G";              svs <- s_CG
+  } else {                                             # T34 (= U34)
+    y3 <- c("A", "G");      svs <- c(s_UA, s_UG)
+  }
+  data.frame(codon = paste0(y1, y2, y3), s = svs, stringsAsFactors = FALSE)
+}
+
+ws_tai_dr <- setNames(rep(0, length(gen_code)), names(gen_code))
+for (i in seq_len(nrow(trna_gcn))) {
+  decoded <- decode_anticodon_dosreis(trna_gcn$anticodon[i])
+  for (j in seq_len(nrow(decoded))) {
+    codon <- decoded$codon[j]
+    if (!is.na(aa_of_codon[codon]) && aa_of_codon[codon] == trna_gcn$amino_acid[i])
+      ws_tai_dr[codon] <- ws_tai_dr[codon] +
+        (1 - decoded$s[j]) * trna_gcn$gcn[i]
+  }
+}
+w_tai_dr <- ws_tai_dr / max(ws_tai_dr[sense_codons])
+
+tai_dosreis0 <- apply(counts_mat0, 1, compute_tai_gene, w_vals = w_tai_dr)
+names(tai_dosreis0) <- rownames(counts_mat0)
+
+stopifnot("tai_dosreis must be in [0,1]" = all(tai_dosreis0 <= 1 + 1e-9, na.rm = TRUE))
+
+# The correction must actually change something, in the expected direction: crediting
+# I:C/I:A/U:G lowers the relative weight of the codons that were previously over-credited,
+# so the two columns must differ while staying strongly correlated.
+both <- !is.na(tai_scores0) & !is.na(tai_dosreis0)
+cat("tai vs tai_dosreis: max |delta| =",
+    round(max(abs(tai_scores0[both] - tai_dosreis0[both])), 4),
+    " Spearman =", round(cor(tai_scores0[both], tai_dosreis0[both],
+                             method = "spearman"), 4), "\n")
+stopifnot("the corrected tAI is identical to the old one - the fix did not take" =
+            max(abs(tai_scores0[both] - tai_dosreis0[both])) > 1e-6)
+
+# Biological spot-check on the DIRECTION of the correction, which a range check cannot do.
+# Two independent consequences, both forced by the published s-values:
+#   - I:A = 0.9999 means an inosine tRNA barely decodes NNA, so NNA codons that were
+#     credited at full weight before must LOSE weight.
+#   - U:G = 0.68 was omitted entirely, so NNG codons gain a decoder and must GAIN weight.
+# (No NNG codon had zero weight beforehand - C34 anticodons already covered them - so the
+# effect is a shift, not a rescue.)
+nna <- sense_codons[grepl("A$", sense_codons)]
+nng <- sense_codons[grepl("G$", sense_codons)]
+cat("mean weight change, NNA codons:",
+    round(mean(w_tai_dr[nna] - w_tai[nna]), 4),
+    "  NNG codons:", round(mean(w_tai_dr[nng] - w_tai[nng]), 4), "\n")
+stopifnot(
+  "NNA codons did not lose weight - the I:A constraint is not being applied" =
+    mean(w_tai_dr[nna] - w_tai[nna]) < 0,
+  "NNG codons did not gain weight - the U:G pairing is still missing" =
+    mean(w_tai_dr[nng] - w_tai[nng]) > 0
+)
+```
+
 ## CSC — Codon Stabilisation Coefficient
 
 ```{r csc}
@@ -713,6 +836,7 @@ codon_opt_df <- tibble(
   gc3 = gc3_scores,
   cai = cai_scores0,
   tai = tai_scores0,
+  tai_dosreis = tai_dosreis0[names(tai_scores0)],
   csc = csc_scores0,
   fop = fop_scores0
 )
@@ -724,6 +848,7 @@ cat("Codon optimality joined. Matrix now:", nrow(feature_matrix), "x", ncol(feat
 cat("Non-NA: gc3 =", sum(!is.na(feature_matrix$gc3)),
     ", cai =", sum(!is.na(feature_matrix$cai)),
     ", tai =", sum(!is.na(feature_matrix$tai)),
+    ", tai_dosreis =", sum(!is.na(feature_matrix$tai_dosreis)),
     ", csc =", sum(!is.na(feature_matrix$csc)),
     ", fop =", sum(!is.na(feature_matrix$fop)), "\n")
 ```
@@ -733,6 +858,7 @@ cat("Non-NA: gc3 =", sum(!is.na(feature_matrix$gc3)),
 stopifnot(all(feature_matrix$gc3 >= 0 & feature_matrix$gc3 <= 100, na.rm = TRUE))
 stopifnot(all(feature_matrix$cai >= 0 & feature_matrix$cai <= 1,   na.rm = TRUE))
 stopifnot(all(feature_matrix$tai >= 0 & feature_matrix$tai <= 1,   na.rm = TRUE))
+stopifnot(all(feature_matrix$tai_dosreis >= 0 & feature_matrix$tai_dosreis <= 1, na.rm = TRUE))
 stopifnot(all(feature_matrix$fop >= 0 & feature_matrix$fop <= 1,   na.rm = TRUE))
 cat("Range checks: gc3 [0–100], cai [0–1], tai [0–1], fop [0–1]: passed\n")
 

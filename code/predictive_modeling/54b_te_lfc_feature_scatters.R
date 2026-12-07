@@ -6,6 +6,12 @@ suppressPackageStartupMessages({library(tidyverse); library(here)})
 
 fm <- readRDS(here("output", "predictive_modeling", "feature_matrix_positional_gc.rds"))
 stopifnot("matrix has duplicate genes" = !anyDuplicated(fm$gene_id_clean))
+# 01v_ drops cds_gc (drop_aggregate_gc), so take it from the base matrix 01v_ was built from.
+base_gc <- readRDS(here("output", "predictive_modeling", "feature_matrix_external_stability.rds")) %>%
+  dplyr::select(transcript_id_clean, cds_gc)
+stopifnot("cds_gc base does not cover every transcript" = all(fm$transcript_id_clean %in% base_gc$transcript_id_clean),
+          "cds_gc already present" = !"cds_gc" %in% names(fm))
+fm <- left_join(fm, base_gc, by = "transcript_id_clean")
 
 read_te <- function(f, label) {
   d <- read_csv(here("output", f), show_col_types = FALSE) %>%
@@ -24,10 +30,32 @@ features <- list(
   gc1  = list(col = "gc1",              x = "GC1, first codon position GC content (%)",  pct = TRUE),
   gc2 = list(col = "gc2",              x = "GC2, second codon position GC content (%)", pct = TRUE),
   gc3  = list(col = "gc3",              x = "GC3, third codon position GC content (%)",  pct = TRUE),
+  cdsgc = list(col = "cds_gc",          x = "CDS GC content (%)",                        pct = TRUE),
   cds  = list(col = "log2_cds_length",  x = "log2 CDS length (nt)",                     pct = FALSE),
   utr5 = list(col = "log2_utr5_length", x = "log2 5' UTR length (nt)",                  pct = FALSE),
-  utr3 = list(col = "log2_utr3_length", x = "log2 3' UTR length (nt)",                  pct = FALSE)
+  utr3 = list(col = "log2_utr3_length", x = "log2 3' UTR length (nt)",                  pct = FALSE),
+  utr5gc = list(col = "utr5_gc",        x = "5' UTR GC content (%)",                    pct = TRUE),
+  utr3gc = list(col = "utr3_gc",        x = "3' UTR GC content (%)",                    pct = TRUE)
 )
+
+# Firefly reporter (the normaliser) as a vertical reference line. It has no TE LFC, only an x value.
+# Its CDS runs ATG..stop like the matrix's cds_sequence, so 01v_'s positional GC applies unchanged.
+gc_at_position <- function(s, position) {
+  s <- toupper(s); n <- nchar(s) %/% 3L
+  b <- substr(rep.int(s, n), seq.int(position, n * 3L, 3L), seq.int(position, n * 3L, 3L))
+  sum(b %in% c("G", "C")) * 100 / n
+}
+ff <- read_csv(here("accessories", "transcribed_plasmids_parsed.csv"), show_col_types = FALSE) %>%
+  filter(construct == "firefly")
+stopifnot("expected exactly one firefly row" = nrow(ff) == 1,
+          "firefly CDS must start ATG and end in a stop" =
+            substr(ff$cds, 1, 3) == "ATG" && substr(ff$cds, nchar(ff$cds) - 2, nchar(ff$cds)) %in% c("TAA", "TAG", "TGA"))
+firefly_x <- c(gc1 = gc_at_position(ff$cds, 1), gc2 = gc_at_position(ff$cds, 2), gc3 = gc_at_position(ff$cds, 3),
+               cds = log2(nchar(ff$cds)), utr5 = log2(nchar(ff$utr5)), utr3 = log2(nchar(ff$utr3)))
+stopifnot("firefly GC3 disagrees with the parsed CSV" = abs(firefly_x[["gc3"]] - ff$gc3_pct) < 0.1,
+          "firefly 5'UTR should be 207 nt" = nchar(ff$utr5) == 207)
+cat("firefly:", paste(sprintf("%s=%.2f", names(firefly_x), firefly_x), collapse = " "), "\n")
+firefly_colour <- "#CC79A7"  # Okabe-Ito reddish purple; orange/sky blue are reserved for eIF3d/eIF3e
 
 for (nm in names(features)) {
   f <- features[[nm]]
@@ -48,5 +76,9 @@ for (nm in names(features)) {
     labs(x = f$x, y = "TE LFC (positive = eIF3d promotes)") +
     theme_classic(base_size = 16) +
     coord_cartesian(ylim = c(-1, 2))  # not ylim(): that would drop rows before the lm fit
+  if (nm == "gc3") p <- p +  # firefly reference only on the GC3 plot
+    geom_vline(xintercept = firefly_x[["gc3"]], colour = firefly_colour, linewidth = 0.8) +
+    annotate("text", x = firefly_x[["gc3"]], y = -1, label = "firefly", colour = firefly_colour,
+             hjust = -0.1, vjust = 0, size = 4.5)
   ggsave(here("plots", sprintf("54b_te_lfc_%s_scatter_mda231.pdf", nm)), p, width = 8, height = 4)
 }

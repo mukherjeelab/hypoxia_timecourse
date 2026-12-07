@@ -1,0 +1,356 @@
+---
+title: "Are eIF3d-promoted mRNAs transcribed from sharper or broader promoters?"
+author: "Kate"
+date: "`r Sys.Date()`"
+output: html_document
+params:
+  pos_geneset_csv: "hypoxia_3d_promotes_TE_1hr_lfc0.5.csv"
+  bg_geneset_csv: "si3d_expressed_background_pool.csv"
+  tss_csv: "tss_table_mdamb231.csv"
+  n_draws: 200
+  n_draws_p: 1000
+  plot_tag: ""
+editor_options:
+  chunk_output_type: console
+---
+
+```{r}
+if (exists("params") && !isTRUE(getOption("knitr.in.progress"))) rm(params)
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+```{r params-fallback}
+if (!exists("params")) {
+  params <- list(
+    pos_geneset_csv = "hypoxia_3d_promotes_TE_1hr_lfc0.5.csv",
+    bg_geneset_csv = "si3d_expressed_background_pool.csv",
+    tss_csv = "tss_table_mdamb231.csv",
+    n_draws = 200,
+    n_draws_p = 1000,
+    plot_tag = ""
+  )
+}
+```
+
+# The question, and what can and cannot answer it
+
+If eIF3d recognizes the 5' end of an mRNA, that only makes sense as a sequence rule when
+the 5' end is a defined sequence. A **broad** promoter fires from a population of start
+positions spread over tens of nucleotides, so each mRNA molecule from that gene has a
+different first few nucleotides. A **sharp** promoter gives one 5' end. So: are the
+eIF3d-promoted mRNAs enriched for sharp promoters?
+
+**The confound that decides whether a result means anything.** Promoter breadth is largely
+promoter class: broad promoters are mostly CpG-island promoters (GC-rich, housekeeping,
+highly expressed), sharp ones are more often tissue-specific and GC-poorer
+(Carninci et al. 2006, *Nat Genet* 38(6):626-35, doi:10.1038/ng1789). The
+eIF3d-promoted set is already GC3-poor and
+short relative to background. So a naive "promoted mRNAs have sharper promoters" is
+expected under GC alone and says nothing about eIF3d. Section 4 therefore repeats
+everything with the background matched on promoter CpG o/e and promoter GC, and section 5
+asks whether breadth survives in a model that already has them.
+
+**Breadth is measured three ways** because refTSS region width is a cross-study cluster
+span, not within-sample CAGE interquantile width (see `README.md`). A conclusion that
+holds on only the weakest definition is not a conclusion.
+
+```{r libs}
+library(here)
+library(tidyverse)
+
+set.seed(9)
+
+eif3d_color <- "#E69F00"   # Okabe-Ito orange: always eIF3d / si3d
+```
+
+# 1. Assemble
+
+```{r load}
+tss <- read_csv(here("output", "tss_cage", params$tss_csv), show_col_types = FALSE)
+pos <- read_csv(here("output", "genesets", params$pos_geneset_csv), show_col_types = FALSE)
+bg  <- read_csv(here("output", "genesets", params$bg_geneset_csv), show_col_types = FALSE)
+
+cat("TSS table:", nrow(tss), "transcripts\n")
+cat("eIF3d-promoted definition:", nrow(pos), "genes\n")
+cat("expressed background definition:", nrow(bg), "genes\n")
+
+stopifnot("promoted and background definitions overlap" =
+            !any(pos$ensembl_gene %in% bg$ensembl_gene))
+
+dat <- tss %>%
+  mutate(set = case_when(
+    gene_id_clean %in% pos$ensembl_gene ~ "eIF3d hypoxia promotes",
+    gene_id_clean %in% bg$ensembl_gene  ~ "Expressed background",
+    TRUE ~ NA_character_
+  )) %>%
+  filter(!is.na(set))
+
+n_pos <- sum(dat$set == "eIF3d hypoxia promotes")
+n_bg  <- sum(dat$set == "Expressed background")
+
+cat("\nafter intersecting with the TSS table:\n")
+cat("  promoted:", n_pos, "  background:", n_bg, "\n")
+
+stopifnot("intersection lost most of the positive set" = n_pos > 0.5 * nrow(pos))
+```
+
+```{r measures}
+measures <- c(
+  region_width = "refTSS region width (nt)",
+  n_regions    = "refTSS regions in promoter (+/-500 nt)",
+  region_span  = "span covered by those regions (nt)"
+)
+
+# `n_regions` is a small integer (median 2 in both sets), so its median is degenerate:
+# every background draw returns the same value, the null sd is 0 and z is NaN. That is a
+# property of the statistic, not a result. Count measures therefore use the mean.
+stat_of <- function(m) if (m == "n_regions") mean else median
+stat_name <- function(m) if (m == "n_regions") "mean" else "median"
+```
+
+# 2. The raw comparison
+
+Medians, a Wilcoxon test, and the direction. Read this as descriptive only - the null band
+in section 3 is what sets the scale, and the matched version in section 4 is what makes it
+interpretable.
+
+```{r raw}
+raw <- map_dfr(names(measures), function(m) {
+  f <- stat_of(m)
+  x <- dat[[m]][dat$set == "eIF3d hypoxia promotes"]
+  y <- dat[[m]][dat$set == "Expressed background"]
+  tibble(
+    measure = m,
+    statistic = stat_name(m),
+    promoted = f(x, na.rm = TRUE),
+    background = f(y, na.rm = TRUE),
+    wilcox_p = wilcox.test(x, y)$p.value
+  )
+}) %>%
+  mutate(direction = if_else(promoted < background,
+                             "promoted sharper", "promoted broader"))
+
+knitr::kable(raw, digits = c(0, 0, 2, 2, 10, 0))
+```
+
+```{r raw-plot, fig.width = 10, fig.height = 3.5}
+long <- dat %>%
+  dplyr::select(set, all_of(names(measures))) %>%
+  pivot_longer(-set, names_to = "measure", values_to = "value") %>%
+  mutate(measure = recode(measure, !!!measures))
+
+ggplot(long, aes(log2(value), color = set)) +
+  geom_density(linewidth = 0.8) +
+  facet_wrap(~measure, scales = "free") +
+  scale_color_manual(values = c("eIF3d hypoxia promotes" = eif3d_color,
+                                "Expressed background" = "grey70")) +
+  labs(x = "log2 value", y = "density", color = NULL,
+       subtitle = paste0("n = ", n_pos, " promoted, ", n_bg, " background")) +
+  theme_classic(base_size = 12) +
+  theme(legend.position = "bottom")
+```
+
+# 3. Null band: what N random expressed mRNAs look like
+
+The background is drawn from the same population as the comparator, so repeated
+size-matched draws from it give a band. The question is whether the promoted set's median
+sits outside that band, not whether it differs from the background median - which it will,
+by sampling alone, at this n.
+
+The empirical p is `(k + 1) / (n + 1)`, so the floor is `1 / (n_draws_p + 1)` and never 0.
+
+```{r null-band}
+bg_dat <- dat %>% filter(set == "Expressed background")
+
+draw_stats <- function(pool, m, n, n_draws) {
+  v <- pool[[m]]
+  f <- stat_of(m)
+  replicate(n_draws, f(sample(v, n), na.rm = TRUE))
+}
+
+null_tbl <- map_dfr(names(measures), function(m) {
+  obs  <- stat_of(m)(dat[[m]][dat$set == "eIF3d hypoxia promotes"], na.rm = TRUE)
+  nulls <- draw_stats(bg_dat, m, n_pos, params$n_draws_p)
+  # Two-sided: how often is a random draw at least as extreme as observed?
+  k <- sum(abs(nulls - median(nulls)) >= abs(obs - median(nulls)))
+  tibble(
+    measure = m,
+    statistic = stat_name(m),
+    observed = obs,
+    null_centre = median(nulls),
+    null_lo = quantile(nulls, 0.025),
+    null_hi = quantile(nulls, 0.975),
+    z = (obs - mean(nulls)) / sd(nulls),
+    emp_p = (k + 1) / (params$n_draws_p + 1)
+  )
+})
+
+knitr::kable(null_tbl, digits = c(0, 0, 2, 2, 2, 2, 2, 4))
+```
+
+```{r null-band-plot, fig.width = 10, fig.height = 3.5}
+# Plot the band itself rather than only the summary number: a single p hides whether
+# observed sits consistently outside the band or at its edge.
+band <- map_dfr(names(measures), function(m) {
+  tibble(measure = m,
+         draw = seq_len(params$n_draws),
+         value = draw_stats(bg_dat, m, n_pos, params$n_draws))
+})
+
+obs_tbl <- null_tbl %>% dplyr::select(measure, observed)
+
+band %>%
+  mutate(measure = recode(measure, !!!measures)) %>%
+  ggplot(aes(value)) +
+  geom_histogram(bins = 30, fill = "grey70", color = NA) +
+  geom_vline(data = mutate(obs_tbl, measure = recode(measure, !!!measures)),
+             aes(xintercept = observed), color = eif3d_color, linewidth = 0.8) +
+  facet_wrap(~measure, scales = "free") +
+  scale_x_continuous(expand = expansion(mult = 0.15)) +
+  labs(x = paste0("statistic over ", n_pos, " random background mRNAs (",
+                  params$n_draws, " draws; mean for the count, median otherwise)"),
+       y = "draws",
+       subtitle = paste0("orange = observed median of the ", n_pos,
+                         " eIF3d-promoted mRNAs")) +
+  theme_classic(base_size = 12)
+
+ggsave(here("plots", paste0("tss04_breadth_null_band", params$plot_tag, ".pdf")), width = 10, height = 3.5)
+```
+
+# 4. The same thing with the background matched on promoter class
+
+The promoted set and the background differ on promoter CpG o/e and promoter GC to begin
+with, and breadth tracks both. So the null band above answers "do promoted mRNAs differ
+from a typical expressed mRNA", which conflates eIF3d with promoter class. Matching the
+draws makes it answer "do promoted mRNAs differ from expressed mRNAs *with the same kind of
+promoter*".
+
+Matching is stratified sampling on quintiles of promoter CpG o/e crossed with quintiles of
+promoter GC (25 strata), drawing each stratum in the proportion the promoted set has it.
+
+```{r promoter-class}
+pc <- dat %>%
+  group_by(set) %>%
+  summarise(n = n(),
+            cpg_oe = median(promoter_cpg_oe, na.rm = TRUE),
+            gc = median(promoter_gc, na.rm = TRUE), .groups = "drop")
+knitr::kable(pc, digits = 3)
+
+cat("Wilcoxon, promoter CpG o/e: p =",
+    format.pval(wilcox.test(promoter_cpg_oe ~ set, data = dat)$p.value), "\n")
+cat("Wilcoxon, promoter GC%: p =",
+    format.pval(wilcox.test(promoter_gc ~ set, data = dat)$p.value), "\n")
+```
+
+```{r matched-null}
+strat <- dat %>%
+  filter(!is.na(promoter_cpg_oe), !is.na(promoter_gc)) %>%
+  mutate(stratum = paste(ntile(promoter_cpg_oe, 5), ntile(promoter_gc, 5), sep = "_"))
+
+want <- strat %>%
+  filter(set == "eIF3d hypoxia promotes") %>%
+  dplyr::count(stratum, name = "n_want")
+
+avail <- strat %>%
+  filter(set == "Expressed background") %>%
+  dplyr::count(stratum, name = "n_avail")
+
+match_plan <- want %>%
+  left_join(avail, by = "stratum") %>%
+  mutate(n_avail = replace_na(n_avail, 0L),
+         n_take = pmin(n_want, n_avail))
+
+cat("strata requested:", nrow(match_plan),
+    " promoted genes matchable:", sum(match_plan$n_take), "of", sum(match_plan$n_want), "\n")
+
+stopifnot("matched draws cover less than 80% of the positive set - strata too fine" =
+            sum(match_plan$n_take) > 0.8 * sum(match_plan$n_want))
+
+bg_strat <- strat %>% filter(set == "Expressed background")
+
+# One sample per stratum, of the size the promoted set needs there.
+bg_by_stratum <- split(bg_strat, bg_strat$stratum)
+take <- setNames(match_plan$n_take, match_plan$stratum)
+
+draw_matched <- function(m) {
+  vals <- unlist(lapply(names(take), function(s) {
+    k <- take[[s]]
+    if (k == 0 || is.null(bg_by_stratum[[s]])) return(numeric(0))
+    sample(bg_by_stratum[[s]][[m]], k)
+  }))
+  stat_of(m)(vals, na.rm = TRUE)
+}
+
+matched_tbl <- map_dfr(names(measures), function(m) {
+  obs_genes <- strat %>%
+    filter(set == "eIF3d hypoxia promotes") %>%
+    semi_join(filter(match_plan, n_take > 0), by = "stratum")
+  obs <- stat_of(m)(obs_genes[[m]], na.rm = TRUE)
+  nulls <- replicate(params$n_draws, draw_matched(m))
+  k <- sum(abs(nulls - median(nulls)) >= abs(obs - median(nulls)))
+  tibble(measure = m,
+         statistic = stat_name(m),
+         observed = obs,
+         matched_null_centre = median(nulls),
+         matched_null_lo = quantile(nulls, 0.025),
+         matched_null_hi = quantile(nulls, 0.975),
+         z = (obs - mean(nulls)) / sd(nulls),
+         emp_p = (k + 1) / (params$n_draws + 1))
+})
+
+knitr::kable(matched_tbl, digits = c(0, 0, 2, 2, 2, 2, 2, 4))
+```
+
+The unmatched and matched bands answer different questions and must not be read as one
+result. If a difference is present unmatched and gone matched, the honest statement is that
+it is promoter class, not eIF3d.
+
+# 5. Does breadth add anything once promoter class is in the model?
+
+A logistic model of promoted-vs-background on breadth plus promoter CpG o/e and GC. The
+coefficient on breadth is the question; it is reported with a likelihood-ratio test against
+the same model without breadth, so the comparison is "does breadth add" rather than "is
+breadth associated".
+
+```{r logistic}
+md <- dat %>%
+  mutate(y = as.integer(set == "eIF3d hypoxia promotes")) %>%
+  filter(!is.na(promoter_cpg_oe), !is.na(promoter_gc))
+
+base_fit <- glm(y ~ promoter_cpg_oe + promoter_gc, data = md, family = binomial())
+
+lr <- map_dfr(names(measures), function(m) {
+  f <- update(base_fit, paste(". ~ . + log2(", m, ")"))
+  a <- anova(base_fit, f, test = "LRT")
+  tibble(measure = m,
+         beta_log2 = coef(f)[[paste0("log2(", m, ")")]],
+         lrt_p = a$`Pr(>Chi)`[2])
+})
+
+knitr::kable(lr, digits = c(0, 4, 6))
+cat("n in model:", nrow(md), "\n")
+```
+
+# 6. Read-out
+
+```{r readout}
+knitr::kable(
+  null_tbl %>%
+    dplyr::select(measure, statistic, observed, null_centre, unmatched_p = emp_p) %>%
+    left_join(dplyr::select(matched_tbl, measure,
+                            matched_null_centre, matched_p = emp_p), by = "measure") %>%
+    left_join(dplyr::select(lr, measure, lrt_p_given_promoter_class = lrt_p), by = "measure"),
+  digits = c(0, 0, 2, 2, 4, 2, 4, 6)
+)
+```
+
+A breadth claim needs all three columns pointing the same way: outside the unmatched band,
+outside the **matched** band, and adding to the model that already knows promoter CpG and
+GC. Anything less is promoter class.
+
+```{r session}
+sessionInfo()
+```

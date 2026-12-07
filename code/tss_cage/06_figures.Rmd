@@ -1,0 +1,470 @@
+---
+title: "TSS / CAGE pass: figures"
+author: "Kate"
+date: "`r Sys.Date()`"
+output: html_document
+params:
+  pos_geneset_csv: "hypoxia_3d_promotes_TE_1hr_lfc0.5.csv"
+  bg_geneset_csv: "si3d_expressed_background_pool.csv"
+  tss_csv: "tss_table_mdamb231.csv"
+  feature_matrix: "translational_control_overview/feature_matrix_tco.rds"
+  n_draws_unmatched: 1000
+  n_draws_matched: 200
+  plot_tag: ""
+  cell_line: "MDA-MB-231"
+  expect_n_pos: 1405
+  expect_n_bg: 8544
+  expect_cap_pct: [64.1, 18.8, 16.9]
+editor_options:
+  chunk_output_type: console
+---
+
+```{r}
+if (exists("params") && !isTRUE(getOption("knitr.in.progress"))) rm(params)
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+```{r params-fallback}
+if (!exists("params")) {
+  params <- list(
+    pos_geneset_csv = "hypoxia_3d_promotes_TE_1hr_lfc0.5.csv",
+    bg_geneset_csv = "si3d_expressed_background_pool.csv",
+    tss_csv = "tss_table_mdamb231.csv",
+    feature_matrix = "translational_control_overview/feature_matrix_tco.rds",
+    n_draws_unmatched = 1000,
+    n_draws_matched = 200,
+    plot_tag = "",
+    cell_line = "MDA-MB-231",
+    expect_n_pos = 1405,
+    expect_n_bg = 8544,
+    expect_cap_pct = c(64.1, 18.8, 16.9)
+  )
+}
+```
+
+# What this notebook is
+
+Presentation figures for the results of `04_tss_breadth_vs_targets.Rmd` (promoter breadth)
+and `05_cap_proximal_sequence.Rmd` (+1 nucleotide, TOP-like start, measured 5'UTR length).
+It recomputes the same statistics from the same inputs with the same seed, and asserts the
+headline numbers match the README so a figure cannot silently drift from the reported
+result.
+
+**TISU is deliberately not plotted.** Its consensus string in `05_` was written from memory
+and has not been checked against Elfakess & Dikstein 2008; until it is, the number is not
+usable.
+
+Wording that every figure must carry: breadth here is **refTSS region width and region
+count**, which measure how much the start varies across up to 17 public studies - not
+within-sample breadth in MDA-MB-231.
+
+```{r libs}
+library(here)
+library(tidyverse)
+library(GenomicFeatures)
+library(GenomicRanges)
+library(Biostrings)
+library(BSgenome.Hsapiens.UCSC.hg38)
+library(patchwork)
+
+set_colors <- c("eIF3d hypoxia promotes" = "#E69F00",   # Okabe-Ito orange: eIF3d
+                "Expressed background"   = "grey70")
+band_colors <- c("unmatched" = "grey70", "matched on promoter CpG o/e + GC" = "#0072B2")
+```
+
+# 1. Assemble
+
+```{r load}
+tss <- read_csv(here("output", "tss_cage", params$tss_csv), show_col_types = FALSE)
+pos <- read_csv(here("output", "genesets", params$pos_geneset_csv), show_col_types = FALSE)
+bg  <- read_csv(here("output", "genesets", params$bg_geneset_csv), show_col_types = FALSE)
+
+stopifnot("promoted and background definitions overlap" =
+            !any(pos$ensembl_gene %in% bg$ensembl_gene))
+
+dat <- tss %>%
+  mutate(set = case_when(
+    gene_id_clean %in% pos$ensembl_gene ~ "eIF3d hypoxia promotes",
+    gene_id_clean %in% bg$ensembl_gene  ~ "Expressed background",
+    TRUE ~ NA_character_
+  )) %>%
+  filter(!is.na(set)) %>%
+  mutate(set = factor(set, levels = names(set_colors)))
+
+n_pos <- sum(dat$set == "eIF3d hypoxia promotes")
+n_bg  <- sum(dat$set == "Expressed background")
+cat("promoted:", n_pos, "  background:", n_bg, "\n")
+
+# The README reports these counts; a mismatch means the inputs changed. Set the expect_*
+# params to NA for a new dataset with no reported numbers yet.
+if (!is.na(params$expect_n_pos))
+  stopifnot("promoted n differs from the reported value" = n_pos == params$expect_n_pos)
+if (!is.na(params$expect_n_bg))
+  stopifnot("background n differs from the reported value" = n_bg == params$expect_n_bg)
+
+n_label <- paste0(params$cell_line, ": n = ", n_pos, " eIF3d-promoted, ", n_bg, " expressed background")
+```
+
+# 2. Breadth: the distributions
+
+Two measures, one per panel. Width is on a log2 axis; region count is a small integer, so
+it is shown as the fraction of transcripts with 1, 2, 3, 4 or 5+ regions.
+
+**Span (first to last region) is computed in `04_` but deliberately not plotted here.** It
+correlates with region count at Spearman 0.76 in both cell lines (each extra region stretches
+it), so as a third panel it mostly repeats the count. Width is nearly independent of count
+(Spearman -0.12 / -0.11), so the two panels shown carry separate information.
+
+```{r breadth-dist, fig.width = 11, fig.height = 3.8}
+fmt_p <- function(p) if (p < 2.2e-16) "p < 2.2e-16" else paste0("p = ", signif(p, 2))
+
+wilcox_label <- function(m) {
+  x <- dat[[m]][dat$set == "eIF3d hypoxia promotes"]
+  y <- dat[[m]][dat$set == "Expressed background"]
+  paste0("Wilcoxon ", fmt_p(wilcox.test(x, y)$p.value),
+         "\nmedian ", median(x), " vs ", median(y), " nt")
+}
+
+# Panel titles say what each measure means in words; the schematic above them shows it.
+panel_titles <- c(
+  region_width = "A. Width of the start region\nnearest the annotated start",
+  n_regions    = "B. Number of separate start regions\nwithin 500 nt of the annotated start"
+)
+
+# Schematic of one made-up promoter. Coordinates are illustrative, not data.
+regions <- tibble(start = c(-430, -170, -80, 300), end = c(-400, -110, 15, 330))
+nearest <- regions[3, ]
+p_schem <- ggplot() +
+  annotate("segment", x = -500, xend = 500, y = 0, yend = 0, color = "grey40") +
+  annotate("rect", xmin = -500, xmax = 500, ymin = -0.25, ymax = 0.25,
+           fill = NA, color = "grey60", linetype = "dashed") +
+  annotate("text", x = 500, y = 0.38, label = "500 nt either side of the annotated start",
+           hjust = 1, size = 3.2, color = "grey40") +
+  geom_rect(data = regions, aes(xmin = start, xmax = end, ymin = -0.12, ymax = 0.12),
+            fill = "grey30") +
+  annotate("segment", x = 0, xend = 0, y = -0.25, yend = 0.25, linetype = "dotted") +
+  annotate("text", x = 0, y = -0.38, label = "annotated start", size = 3.2) +
+  # A: width of the nearest region
+  annotate("segment", x = nearest$start, xend = nearest$end, y = -0.19, yend = -0.19,
+           color = set_colors[[1]], linewidth = 1.2) +
+  annotate("text", x = nearest$end + 20, y = -0.19, label = "A", hjust = 0,
+           fontface = "bold", color = set_colors[[1]]) +
+  # B: count of regions
+  annotate("text", x = (regions$start + regions$end) / 2, y = 0.2, label = 1:4, size = 3.2,
+           fontface = "bold", color = "#0072B2") +
+  annotate("text", x = -300, y = 0.38, label = "B = 4", fontface = "bold", color = "#0072B2") +
+  annotate("text", x = -520, y = 0, label = "5'", hjust = 1, size = 3.5) +
+  annotate("text", x = 520, y = 0, label = "3'", hjust = 0, size = 3.5) +
+  coord_cartesian(xlim = c(-560, 560), ylim = c(-0.45, 0.45), clip = "off") +
+  labs(subtitle = paste0("Example promoter (made up): grey boxes = refTSS start regions, ",
+                         "where 5'-end data shows transcription starting")) +
+  theme_void(base_size = 12)
+
+ecdf_panel <- function(m) {
+  d <- dat %>% dplyr::select(set, value = all_of(m))
+  ggplot(d, aes(log2(value), color = set)) +
+    stat_ecdf(linewidth = 0.8) +
+    annotate("text", x = Inf, y = -Inf, label = wilcox_label(m),
+             hjust = 1.05, vjust = -0.4, size = 3.2) +
+    scale_color_manual(values = set_colors) +
+    labs(title = panel_titles[[m]], x = "log2 nt", y = "cumulative fraction", color = NULL) +
+    theme_classic(base_size = 12) +
+    theme(plot.title = element_text(size = 11))
+}
+p_width <- ecdf_panel("region_width")
+
+cnt <- dat %>%
+  mutate(n_reg = if_else(n_regions >= 5, "5+", as.character(n_regions)),
+         n_reg = factor(n_reg, levels = c("1", "2", "3", "4", "5+"))) %>%
+  dplyr::count(set, n_reg) %>%
+  group_by(set) %>% mutate(frac = n / sum(n)) %>% ungroup()
+
+means <- dat %>% group_by(set) %>% summarise(m = mean(n_regions), .groups = "drop")
+cnt_label <- paste0("mean ", round(means$m[1], 2), " vs ", round(means$m[2], 2),
+                    "\nWilcoxon ", fmt_p(wilcox.test(n_regions ~ set, data = dat)$p.value))
+
+p_cnt <- ggplot(cnt, aes(n_reg, frac, fill = set)) +
+  geom_col(position = "dodge") +
+  annotate("text", x = Inf, y = Inf, label = cnt_label,
+           hjust = 1.1, vjust = 1.4, size = 3.2) +
+  scale_fill_manual(values = set_colors) +
+  labs(title = panel_titles[["n_regions"]], x = "number of start regions",
+       y = "fraction of transcripts", fill = NULL) +
+  theme_classic(base_size = 12) +
+  theme(plot.title = element_text(size = 11)) +
+  guides(fill = "none")   # same two sets as the line legend; one legend is enough
+
+p_breadth <- (p_schem /
+                (p_width | p_cnt) +
+                patchwork::plot_layout(heights = c(0.45, 1))) +
+  patchwork::plot_layout(guides = "collect") +
+  patchwork::plot_annotation(
+    title = paste0(params$cell_line, ": refTSS start-region breadth, eIF3d-promoted vs expressed background"),
+    subtitle = paste0(n_label,
+                      ".\nBroader promoter = higher on A or B. Measured from public data ",
+                      "pooled across up to 17 studies, not within ", params$cell_line, "."),
+    theme = theme(legend.position = "bottom")
+  ) &
+  theme(legend.position = "bottom")
+p_breadth
+ggsave(here("plots", paste0("tss06_breadth_distributions", params$plot_tag, ".pdf")), p_breadth, width = 10, height = 6)
+```
+
+# 3. Breadth: against chance, with and without promoter-class matching
+
+The distribution plot above shows a shift; this shows whether it is bigger than chance. Each
+grey histogram is the statistic over `n_pos` random expressed-background mRNAs. Each blue
+histogram is the same, but drawn to match the promoted set's promoter CpG o/e x GC
+(5 x 5 quintile strata), so it asks whether the shift survives once promoter class is held
+fixed. The orange line is the observed value. Same sampling logic and seed as `04_`.
+
+```{r null-funs}
+stat_of <- function(m) if (m == "n_regions") mean else median
+measures <- c(region_width = "A. width of nearest start region\n(median nt)",
+              n_regions    = "B. number of start regions\n(mean)")
+
+set.seed(9)
+bg_dat <- dat %>% filter(set == "Expressed background")
+
+unmatched <- map_dfr(names(measures), function(m) {
+  v <- bg_dat[[m]]
+  tibble(measure = m, band = "unmatched",
+         value = replicate(params$n_draws_unmatched, stat_of(m)(sample(v, n_pos))))
+})
+
+strat <- dat %>%
+  filter(!is.na(promoter_cpg_oe), !is.na(promoter_gc)) %>%
+  mutate(stratum = paste(ntile(promoter_cpg_oe, 5), ntile(promoter_gc, 5), sep = "_"))
+
+plan <- strat %>% filter(set == "eIF3d hypoxia promotes") %>%
+  dplyr::count(stratum, name = "n_want") %>%
+  left_join(strat %>% filter(set == "Expressed background") %>%
+              dplyr::count(stratum, name = "n_avail"), by = "stratum") %>%
+  mutate(n_avail = replace_na(n_avail, 0L), n_take = pmin(n_want, n_avail))
+
+stopifnot("matched draws cover less than 80% of the positive set" =
+            sum(plan$n_take) > 0.8 * sum(plan$n_want))
+
+bg_by <- split(strat %>% filter(set == "Expressed background"),
+               strat$stratum[strat$set == "Expressed background"])
+take <- setNames(plan$n_take, plan$stratum)
+
+matched <- map_dfr(names(measures), function(m) {
+  tibble(measure = m, band = "matched on promoter CpG o/e + GC",
+         value = replicate(params$n_draws_matched, {
+           vals <- unlist(lapply(names(take), function(s) {
+             if (take[[s]] == 0 || is.null(bg_by[[s]])) return(numeric(0))
+             sample(bg_by[[s]][[m]], take[[s]])
+           }))
+           stat_of(m)(vals)
+         }))
+})
+
+obs_pos <- strat %>% filter(set == "eIF3d hypoxia promotes") %>%
+  semi_join(filter(plan, n_take > 0), by = "stratum")
+
+observed <- map_dfr(names(measures), function(m) bind_rows(
+  tibble(measure = m, band = "unmatched",
+         observed = stat_of(m)(dat[[m]][dat$set == "eIF3d hypoxia promotes"])),
+  tibble(measure = m, band = "matched on promoter CpG o/e + GC",
+         observed = stat_of(m)(obs_pos[[m]]))
+))
+
+emp <- bind_rows(unmatched, matched) %>%
+  left_join(observed, by = c("measure", "band")) %>%
+  group_by(measure, band) %>%
+  summarise(
+    n_draws = n(),
+    null_centre = median(value),
+    observed = dplyr::first(observed),
+    k = sum(abs(value - median(value)) >= abs(dplyr::first(observed) - median(value))),
+    p = (k + 1) / (n_draws + 1),
+    z = (dplyr::first(observed) - mean(value)) / sd(value),
+    .groups = "drop"
+  )
+knitr::kable(emp, digits = 3)
+
+# MDA-MB-231 README: every matched p at the floor (0.005 at 200 draws). Asserted only when
+# reproducing that reported result, not for a new dataset.
+mc <- emp %>% filter(band != "unmatched")
+if (!is.na(params$expect_n_pos))
+  stopifnot("matched p no longer at the floor for every breadth measure" =
+              all(mc$p <= 1 / (params$n_draws_matched + 1) + 1e-9))
+```
+
+```{r breadth-null-plot, fig.width = 8.5, fig.height = 4.4}
+null_long <- bind_rows(unmatched, matched) %>%
+  mutate(measure = factor(recode(measure, !!!measures), levels = measures),
+         band = factor(band, levels = names(band_colors)))
+
+obs_plot <- observed %>%
+  dplyr::filter(band == "unmatched") %>%
+  mutate(measure = factor(recode(measure, !!!measures), levels = measures))
+
+p_lab <- emp %>%
+  mutate(measure = factor(recode(measure, !!!measures), levels = measures),
+         short = if_else(band == "unmatched", "unmatched", "matched")) %>%
+  group_by(measure) %>%
+  summarise(label = paste0(short, ": p = ", signif(p, 2), ", z = ", round(z, 1),
+                           collapse = "\n"), .groups = "drop")
+
+p_null <- ggplot(null_long, aes(value, fill = band)) +
+  geom_histogram(bins = 40, alpha = 0.6, position = "identity", color = NA) +
+  geom_vline(data = obs_plot, aes(xintercept = observed),
+             color = set_colors[["eIF3d hypoxia promotes"]], linewidth = 0.9) +
+  geom_text(data = p_lab, aes(x = -Inf, y = Inf, label = label), inherit.aes = FALSE,
+            hjust = -0.05, vjust = 1.4, size = 3.1) +
+  facet_wrap(~measure, scales = "free") +
+  scale_fill_manual(values = band_colors) +
+  scale_x_continuous(expand = expansion(mult = 0.2)) +
+  labs(x = paste0("statistic over ", n_pos, " random expressed-background mRNAs"),
+       y = "draws", fill = "null",
+       title = paste0(params$cell_line, ": breadth vs random background draws"),
+       subtitle = paste0("orange = eIF3d-promoted (n = ", n_pos, "); ",
+                         params$n_draws_unmatched, " unmatched, ",
+                         params$n_draws_matched, " matched draws; p floor = 1/(draws+1)")) +
+  theme_classic(base_size = 12) +
+  theme(legend.position = "bottom")
+p_null
+ggsave(here("plots", paste0("tss06_breadth_null_bands", params$plot_tag, ".pdf")), p_null, width = 8.5, height = 4.4)
+```
+
+The orange line is the unmatched observed value. The matched observed value is computed on
+the promoted genes that fall in matchable strata, so it can differ slightly; it is in the
+table above.
+
+# 4. Cap-proximal sequence at the measured start
+
+Same extraction as `05_`: the base at the measured start (the 5'-most base of the chosen
+refTSS region) and the 9 bases after it.
+
+```{r extract}
+txdb <- AnnotationDbi::loadDb(here("accessories", "human", "txdb.gencode49.sqlite"))
+tx_all <- transcripts(txdb, columns = "tx_name")
+tx_all$transcript_id_clean <- sub("\\..*", "", tx_all$tx_name)
+
+chrom <- as.character(seqnames(tx_all))[match(dat$transcript_id_clean,
+                                              tx_all$transcript_id_clean)]
+stopifnot("could not place every TSS on a chromosome" = !any(is.na(chrom)))
+
+gr <- GRanges(chrom, IRanges(
+  start = ifelse(dat$strand == "+", dat$measured_tss - 1, dat$measured_tss - 9),
+  end   = ifelse(dat$strand == "+", dat$measured_tss + 9, dat$measured_tss + 1)),
+  strand = dat$strand)
+s <- getSeq(BSgenome.Hsapiens.UCSC.hg38, gr)   # positions -1 .. +10
+stopifnot(all(width(s) == 11))
+
+dat <- dat %>% mutate(
+  nt_minus1 = as.character(subseq(s, 1, 1)),
+  nt_plus1  = as.character(subseq(s, 2, 2)),
+  first10   = as.character(subseq(s, 2, 11)),
+  purine_plus1 = nt_plus1 %in% c("A", "G"),
+  a_plus1      = nt_plus1 == "A",
+  # TOP-like threshold is OURS (C at +1, >= 4 pyrimidines in +2..+9), as in 05_.
+  top_like = nt_plus1 == "C" & str_count(str_sub(first10, 2, 9), "[CT]") >= 4
+)
+
+# Coordinate check, as in 05_: initiation prefers pyrimidine at -1, purine at +1.
+stopifnot(mean(dat$purine_plus1) > 0.5, mean(dat$nt_minus1 %in% c("C", "T")) > 0.5)
+```
+
+```{r cap-null}
+set.seed(9)
+flags <- c(purine_plus1 = "purine (A/G) at +1",
+           a_plus1      = "A at +1",
+           top_like     = "TOP-like start\n(our threshold)")
+
+cap <- map_dfr(names(flags), function(f) {
+  obs <- mean(dat[[f]][dat$set == "eIF3d hypoxia promotes"])
+  v <- dat[[f]][dat$set == "Expressed background"]
+  nulls <- replicate(params$n_draws_unmatched, mean(sample(v, n_pos)))
+  k <- sum(abs(nulls - median(nulls)) >= abs(obs - median(nulls)))
+  tibble(flag = f, observed = obs, centre = median(nulls),
+         lo = quantile(nulls, 0.025), hi = quantile(nulls, 0.975),
+         z = (obs - mean(nulls)) / sd(nulls),
+         p = (k + 1) / (params$n_draws_unmatched + 1))
+})
+knitr::kable(cap, digits = 4)
+
+if (!any(is.na(params$expect_cap_pct)))
+  stopifnot("cap-proximal fractions differ from the reported values" =
+              isTRUE(all.equal(round(100 * cap$observed, 1), params$expect_cap_pct)))
+```
+
+```{r cap-plot, fig.width = 7, fig.height = 4}
+cap_plot <- cap %>%
+  mutate(flag = factor(recode(flag, !!!flags), levels = flags),
+         label = paste0("z = ", sprintf("%+.1f", z), ", p = ", signif(p, 2)))
+
+p_cap <- ggplot(cap_plot, aes(y = flag)) +
+  geom_errorbarh(aes(xmin = 100 * lo, xmax = 100 * hi), height = 0.25,
+                 color = "grey50", linewidth = 0.8) +
+  geom_point(aes(x = 100 * centre), shape = 21, fill = "white", color = "grey50", size = 2.5) +
+  geom_point(aes(x = 100 * observed), color = set_colors[["eIF3d hypoxia promotes"]], size = 3.5) +
+  geom_text(aes(x = 100 * pmax(hi, observed), label = label),
+            hjust = -0.15, size = 3.2) +
+  scale_x_continuous(expand = expansion(mult = c(0.05, 0.35))) +
+  labs(x = "% of transcripts", y = NULL,
+       title = paste0(params$cell_line, ": cap-proximal start at the refTSS start"),
+       subtitle = paste0("orange = eIF3d-promoted (n = ", n_pos, ")\ngrey = middle 95% of ",
+                         params$n_draws_unmatched, " random draws of ", n_pos,
+                         "\nfrom the expressed background (n = ", n_bg, ")")) +
+  theme_classic(base_size = 12)
+p_cap
+ggsave(here("plots", paste0("tss06_cap_proximal_null_bands", params$plot_tag, ".pdf")), p_cap, width = 7.5, height = 4.5)
+```
+
+The +1 nucleotide cannot be separated from a possible m6Am modification from sequence
+alone; say so wherever this figure is shown.
+
+# 5. 5'UTR length, annotated vs measured start
+
+```{r utr5}
+fm <- readRDS(here("output", params$feature_matrix)) %>%
+  dplyr::select(transcript_id_clean, utr5_length)
+
+u <- dat %>%
+  left_join(fm, by = "transcript_id_clean") %>%
+  mutate(offset = if_else(strand == "+", measured_tss - annotated_tss,
+                          annotated_tss - measured_tss),
+         utr5_length_measured = utr5_length - offset) %>%
+  filter(!is.na(utr5_length_measured), utr5_length_measured > 0)
+
+long_u <- u %>%
+  dplyr::select(set, `annotated start (GENCODE)` = utr5_length,
+                `measured start (refTSS)` = utr5_length_measured) %>%
+  pivot_longer(-set, names_to = "start", values_to = "len")
+
+lab_u <- long_u %>%
+  group_by(start) %>%
+  summarise(label = {
+    x <- len[set == "eIF3d hypoxia promotes"]; y <- len[set == "Expressed background"]
+    paste0("median ", median(x), " vs ", median(y), " nt",
+           "\nWilcoxon ", fmt_p(wilcox.test(x, y)$p.value),
+           "\nn = ", length(x), " / ", length(y))
+  }, .groups = "drop")
+knitr::kable(lab_u)
+```
+
+```{r utr5-plot, fig.width = 9, fig.height = 4}
+p_utr <- ggplot(long_u, aes(log2(len), color = set)) +
+  stat_ecdf(linewidth = 0.8) +
+  geom_text(data = lab_u, aes(x = Inf, y = -Inf, label = label), inherit.aes = FALSE,
+            hjust = 1.05, vjust = -0.3, size = 3.2) +
+  facet_wrap(~start) +
+  scale_color_manual(values = set_colors) +
+  labs(x = "log2 5'UTR length (nt)", y = "cumulative fraction", color = NULL,
+       title = paste0(params$cell_line, ": 5'UTR length from the annotated and the refTSS start"),
+       subtitle = "measured length = annotated length minus the offset of the refTSS start; non-positive lengths dropped") +
+  theme_classic(base_size = 12) +
+  theme(legend.position = "bottom")
+p_utr
+ggsave(here("plots", paste0("tss06_utr5_length_annotated_vs_measured", params$plot_tag, ".pdf")), p_utr, width = 9, height = 4)
+```
+
+```{r session}
+sessionInfo()
+```
